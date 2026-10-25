@@ -1,0 +1,140 @@
+import os
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+
+import crm
+from app import Handler
+from lead_agent import Lead
+
+
+class LocalCrmFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {
+            "CRM_DATABASE": "local",
+            "CRM_SQLITE_PATH": str(Path(self.temp_dir.name) / "crm.sqlite3"),
+            "LOCAL_ADMIN_EMAIL": "admin@test.local",
+            "LOCAL_ADMIN_PASSWORD": "TestPassword123!",
+            "LOCAL_AGENT_MODE": "mock",
+            "COOKIE_SECURE": "false",
+        })
+        self.env.start()
+        crm.init_local_database()
+        self.worker = crm.TaskWorker(poll_seconds=0.02)
+        self.worker.start()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = requests.Session()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.worker.stop()
+        self.server.shutdown()
+        self.thread.join(timeout=5)
+        self.server.server_close()
+        self.env.stop()
+        self.temp_dir.cleanup()
+
+    def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
+        login = self.client.post(self.base_url + "/api/auth/login", json={
+            "email": "admin@test.local", "password": "TestPassword123!",
+        }, timeout=5)
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["user"]["role"], "admin")
+
+        created = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "照明线索", "keyword": "照明出口", "target_count": 3,
+        }, timeout=5)
+        self.assertEqual(created.status_code, 201, created.text)
+        task = created.json()["item"]
+        started = self.client.post(self.base_url + f"/api/tasks/{task['id']}/start", json={}, timeout=5)
+        self.assertEqual(started.status_code, 202, started.text)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            tasks = self.client.get(self.base_url + "/api/tasks", timeout=5).json()["items"]
+            task = next(item for item in tasks if item["id"] == task["id"])
+            if task["status"] in {"completed", "failed", "cancelled"}:
+                break
+            time.sleep(0.03)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(task["progress_count"], 3)
+
+        leads_response = self.client.get(self.base_url + "/api/leads", timeout=5)
+        self.assertEqual(leads_response.status_code, 200, leads_response.text)
+        leads = leads_response.json()["items"]
+        self.assertEqual(len(leads), 3)
+        self.assertTrue(all(lead["website"].endswith(".example") for lead in leads))
+
+        employee = self.client.post(self.base_url + "/api/staff", json={
+            "email": "staff@test.local", "password": "StaffPassword123!",
+        }, timeout=5)
+        self.assertEqual(employee.status_code, 201, employee.text)
+        staff_list = self.client.get(self.base_url + "/api/staff", timeout=5)
+        self.assertEqual(staff_list.status_code, 200, staff_list.text)
+        self.assertEqual([item["email"] for item in staff_list.json()["items"]], ["staff@test.local"])
+        staff_client = requests.Session()
+        staff_login = staff_client.post(self.base_url + "/api/auth/login", json={
+            "email": "staff@test.local", "password": "StaffPassword123!",
+        }, timeout=5)
+        self.assertEqual(staff_login.status_code, 200, staff_login.text)
+        self.assertEqual(staff_client.get(self.base_url + "/api/tasks", timeout=5).status_code, 403)
+        self.assertEqual(staff_client.get(self.base_url + "/api/staff", timeout=5).status_code, 403)
+
+        lead = leads[0]
+        updated = staff_client.patch(self.base_url + f"/api/leads/{lead['id']}", json={
+            "status": "已联系", "result": "无效", "reason": "无人接听",
+        }, timeout=5)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["item"]["reason"], "无人接听")
+        stats = staff_client.get(self.base_url + "/api/stats", timeout=5).json()
+        self.assertEqual((stats["total"], stats["contacted"], stats["invalid"]), (3, 1, 1))
+
+        self.assertEqual(self.client.post(self.base_url + "/api/auth/logout", json={}, timeout=5).status_code, 200)
+        self.assertEqual(self.client.get(self.base_url + "/api/tasks", timeout=5).status_code, 401)
+
+    def test_task_progress_counts_only_newly_inserted_domains(self):
+        login = self.client.post(self.base_url + "/api/auth/login", json={
+            "email": "admin@test.local", "password": "TestPassword123!",
+        }, timeout=5)
+        self.assertEqual(login.status_code, 200, login.text)
+        shared_domain_leads = [
+            Lead(
+                company=f"重复域名企业 {index}", website="https://same.example", location="",
+                industry="照明", public_business_email="sales@same.example", public_business_phone="",
+                score=20, score_reason="测试", evidence="测试", source_url="https://same.example/about",
+                contact_source_url="", collected_at="2026-10-25T00:00:00+00:00",
+            )
+            for index in range(2)
+        ]
+        created = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "去重计数测试", "keyword": "照明", "target_count": 2,
+        }, timeout=5)
+        self.assertEqual(created.status_code, 201, created.text)
+        task_id = created.json()["item"]["id"]
+        with patch.object(crm.TaskWorker, "_mock_leads", return_value=shared_domain_leads):
+            started = self.client.post(self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5)
+            self.assertEqual(started.status_code, 202, started.text)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                response = self.client.get(self.base_url + "/api/tasks", timeout=5)
+                task = next(item for item in response.json()["items"] if item["id"] == task_id)
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(0.03)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(task["progress_count"], 1)
+        leads = self.client.get(self.base_url + "/api/leads", timeout=5).json()["items"]
+        self.assertEqual(sum(item["website_domain"] == "same.example" for item in leads), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

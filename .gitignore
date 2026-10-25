@@ -1,0 +1,8 @@
+.env
+output/
+data/
+.playwright-cli/
+runtime/node_modules/
+__pycache__/
+*.py[cod]
+*.log
