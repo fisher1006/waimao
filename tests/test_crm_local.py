@@ -11,7 +11,7 @@ import requests
 
 import crm
 from app import Handler
-from lead_agent import Lead, load_dotenv
+from lead_agent import Lead
 
 
 class LocalCrmFlowTests(unittest.TestCase):
@@ -44,12 +44,6 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
-        load_dotenv()
-        node_bin = os.getenv("NODE_BIN", "node")
-        node_modules = os.getenv("NODE_MODULES", "")
-        if not os.path.isfile(node_bin) or not os.path.isdir(os.path.join(node_modules, "@oai", "artifact-tool")):
-            self.skipTest("未配置可用的 Node.js 与 @oai/artifact-tool 集成运行时")
-
         login = self.client.post(self.base_url + "/api/auth/login", json={
             "username": "admin", "password": "TestPassword123!",
         }, timeout=5)
@@ -322,6 +316,53 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(run["search_queries"], ["工业照明制造商"])
         self.assertEqual(run["model"], "TEST_MODEL")
         self.assertEqual(run["search_results"], 3)
+
+    def test_repeated_existing_domains_stop_after_empty_round_limit(self):
+        self.assertEqual(self.client.post(self.base_url + "/api/auth/login", json={
+            "username": "admin", "password": "TestPassword123!",
+        }, timeout=5).status_code, 200)
+        task_id = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "重复域名停止测试", "keyword": "工业照明", "target_count": 1,
+        }, timeout=5).json()["item"]["id"]
+        existing = self.client.post(self.base_url + "/api/leads", json={
+            "company_name": "已存在企业", "website": "https://repeat.example",
+        }, timeout=5)
+        self.assertEqual(existing.status_code, 201, existing.text)
+
+        lead = Lead(
+            company="重复企业", website="https://repeat.example", location="",
+            industry="工业照明", public_business_email="sales@repeat.example",
+            public_business_phone="", score=20, score_reason="测试", evidence="测试",
+            source_url="https://repeat.example/about", contact_source_url="",
+            collected_at="2026-10-26T00:00:00+00:00",
+        )
+        with patch.dict(os.environ, {"LOCAL_AGENT_MODE": "live", "CRM_MAX_EMPTY_ROUNDS": "3"}), patch.object(
+            crm, "run_ai_lead_agent_detailed", return_value=(
+                [lead], ["工业照明制造商"], "TEST_MODEL",
+                {"search_results": 1, "pages_fetched": 1, "qualified": 1, "contactable": 1},
+            ),
+        ) as collect:
+            started = self.client.post(self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5)
+            self.assertEqual(started.status_code, 202, started.text)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                task = next(item for item in self.client.get(
+                    self.base_url + "/api/tasks", timeout=5
+                ).json()["items"] if item["id"] == task_id)
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(0.03)
+
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(task["progress_count"], 0)
+        self.assertIn("连续 3 轮没有新增线索", task["error_message"])
+        self.assertIn("已存在 3 条", task["error_message"])
+        self.assertIn("新增入库 0 条", task["error_message"])
+        self.assertEqual(collect.call_count, 3)
+        run = self.client.get(self.base_url + f"/api/tasks/{task_id}/runs", timeout=5).json()["items"][0]
+        self.assertEqual(run["existing_count"], 3)
+        self.assertEqual(run["inserted_count"], 0)
+        self.assertEqual(run["contactable_count"], 3)
 
     def test_cancelled_run_does_not_block_immediate_retry(self):
         self.assertEqual(self.client.post(self.base_url + "/api/auth/login", json={

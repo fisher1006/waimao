@@ -10,6 +10,8 @@ create table if not exists waimao.task_runs (
   search_results integer not null default 0 check (search_results >= 0),
   pages_fetched integer not null default 0 check (pages_fetched >= 0),
   qualified_count integer not null default 0 check (qualified_count >= 0),
+  contactable_count integer not null default 0 check (contactable_count >= 0),
+  existing_count integer not null default 0 check (existing_count >= 0),
   inserted_count integer not null default 0 check (inserted_count >= 0),
   model text not null default '',
   error_message text,
@@ -25,5 +27,8 @@ create index if not exists waimao_task_runs_task_created_idx
 alter table waimao.task_runs enable row level security;
 grant all on waimao.task_runs to service_role;
 revoke all on waimao.task_runs from anon, authenticated;
+
+alter table waimao.task_runs add column if not exists contactable_count integer not null default 0;
+alter table waimao.task_runs add column if not exists existing_count integer not null default 0;
 
 notify pgrst, 'reload schema';

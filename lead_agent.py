@@ -9,6 +9,7 @@ import socket
 import subprocess
 import urllib.parse
 import urllib.robotparser
+import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -404,7 +405,7 @@ def run_ai_lead_agent_detailed(
 ) -> tuple[list[Lead], list[str], str, dict[str, int]]:
     config = _model_config()
     queries = [] if seed_urls else _plan_search_queries(topic, region)
-    stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0}
+    stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0, "contactable": 0}
     if seed_urls:
         results = [{"url": url.strip(), "title": "", "description": ""} for url in seed_urls if url.strip()][:10]
     else:
@@ -432,8 +433,10 @@ def run_ai_lead_agent_detailed(
     stats["pages_fetched"] = len(candidates)
     qualified = _qualify_leads(candidates, topic, region) if candidates else []
     # 联系方式是可联系线索的必要条件；没有公开邮箱或电话的企业不进入 CRM。
-    leads = [lead for lead in qualified if lead.public_business_email or lead.public_business_phone][:max_results]
-    stats["qualified"] = len(leads)
+    stats["qualified"] = len(qualified)
+    contactable = [lead for lead in qualified if lead.public_business_email or lead.public_business_phone]
+    stats["contactable"] = len(contactable)
+    leads = contactable[:max_results]
     return leads, queries, config["model"], stats
 
 
@@ -680,23 +683,74 @@ def export_xlsx(leads: list[Lead], topic: str, region: str) -> Path:
     output_dir.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output_path = output_dir / f"公开企业线索-{stamp}.xlsx"
-    payload = json.dumps({"leads": [asdict(row) for row in leads], "topic": topic, "region": region}, ensure_ascii=False)
-    node_bin = os.getenv("NODE_BIN") or "node"
-    env = os.environ.copy()
-    if os.getenv("NODE_MODULES"):
-        env["NODE_PATH"] = os.getenv("NODE_MODULES", "")
-    inspect_path = output_path.with_suffix(output_path.suffix + ".inspect.ndjson")
-    succeeded = False
-    try:
-        proc = subprocess.run(
-            [node_bin, str(ROOT / "runtime" / "export_xlsx.mjs"), str(output_path)],
-            input=payload, text=True, capture_output=True, timeout=90, env=env,
-        )
-        if proc.returncode != 0 or not output_path.exists():
-            raise RuntimeError("Excel 导出失败：" + (proc.stderr[-1200:] or proc.stdout[-1200:]))
-        succeeded = True
-        return output_path
-    finally:
-        inspect_path.unlink(missing_ok=True)
-        if not succeeded:
-            output_path.unlink(missing_ok=True)
+    headers = [
+        "企业名称", "官网", "搜索地区（未核验）", "行业/产品", "公开业务邮箱", "公开业务电话",
+        "线索分", "评分依据", "网页证据词", "企业信息来源", "联系方式来源", "采集时间", "跟进状态",
+    ]
+    keys = [
+        "company", "website", "location", "industry", "public_business_email", "public_business_phone",
+        "score", "score_reason", "evidence", "source_url", "contact_source_url", "collected_at", "status",
+    ]
+    values = [headers] + [[asdict(lead).get(key, "") for key in keys] for lead in leads]
+
+    def xml_text(value: Any) -> str:
+        text = str(value if value is not None else "")
+        # XML 1.0 不允许这些控制字符，避免个别网页证据导致整个工作簿损坏。
+        text = "".join(char for char in text if char in "\t\n\r" or ord(char) >= 0x20)
+        return html.escape(text, quote=False)
+
+    def cell(value: Any, column: int, row: int) -> str:
+        reference = f"{chr(65 + column)}{row}"
+        if isinstance(value, bool):
+            value = int(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f'<c r="{reference}"><v>{value}</v></c>'
+        return f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{xml_text(value)}</t></is></c>'
+
+    rows = []
+    for row_number, row in enumerate(values, start=1):
+        rows.append(f'<row r="{row_number}">' + "".join(
+            cell(value, column, row_number) for column, value in enumerate(row)
+        ) + "</row>")
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="15"/><sheetData>' + "".join(rows) +
+        '</sheetData><autoFilter ref="A1:M' + str(max(len(values), 1)) + '"/></worksheet>'
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="企业线索" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    package_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '</Relationships>'
+    )
+    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as workbook:
+        workbook.writestr("[Content_Types].xml", content_types)
+        workbook.writestr("_rels/.rels", package_rels)
+        workbook.writestr("xl/workbook.xml", workbook_xml)
+        workbook.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        workbook.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return output_path

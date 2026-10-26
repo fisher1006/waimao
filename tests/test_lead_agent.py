@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import requests
 
-from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _plan_search_queries, _qualify_leads, _score, _select_contact_links, export_xlsx, load_dotenv, normalize_url
+from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _plan_search_queries, _qualify_leads, _score, _select_contact_links, export_xlsx, normalize_url
 
 
 class LeadAgentTests(unittest.TestCase):
@@ -245,13 +245,7 @@ class LeadAgentTests(unittest.TestCase):
         self.assertEqual(request["response_format"]["type"], "json_object")
         self.assertEqual(result, {"queries": ["照明 出口"]})
 
-    def test_exports_a_valid_xlsx_with_configured_node_runtime(self):
-        load_dotenv()
-        node_bin = os.getenv("NODE_BIN", "node")
-        node_modules = os.getenv("NODE_MODULES", "")
-        if not os.path.isfile(node_bin) or not os.path.isdir(os.path.join(node_modules, "@oai", "artifact-tool")):
-            self.skipTest("未配置可用的 Node.js 与 @oai/artifact-tool 集成运行时")
-
+    def test_exports_a_valid_xlsx_without_node_runtime(self):
         lead = Lead(
             company="Example Lighting", website="https://example.com", location="待核实",
             industry="照明", public_business_email="sales@example.com", public_business_phone="",
@@ -259,7 +253,8 @@ class LeadAgentTests(unittest.TestCase):
             source_url="https://example.com/about", contact_source_url="https://example.com/contact",
             collected_at="2026-10-25T00:00:00+00:00",
         )
-        output = export_xlsx([lead], "照明", "广东")
+        with patch.dict(os.environ, {"NODE_BIN": "/missing-node", "NODE_MODULES": "/missing-modules"}):
+            output = export_xlsx([lead], "照明", "广东")
         try:
             self.assertFalse(output.with_suffix(output.suffix + ".inspect.ndjson").exists())
             with zipfile.ZipFile(output) as workbook:
@@ -271,12 +266,6 @@ class LeadAgentTests(unittest.TestCase):
             output.unlink(missing_ok=True)
 
     def test_search_form_returns_downloadable_xlsx(self):
-        load_dotenv()
-        node_bin = os.getenv("NODE_BIN", "node")
-        node_modules = os.getenv("NODE_MODULES", "")
-        if not os.path.isfile(node_bin) or not os.path.isdir(os.path.join(node_modules, "@oai", "artifact-tool")):
-            self.skipTest("未配置可用的 Node.js 与 @oai/artifact-tool 集成运行时")
-
         from app import Handler
 
         lead = Lead(

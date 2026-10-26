@@ -84,6 +84,7 @@ def init_local_database() -> None:
                 CHECK(status IN ('queued','running','completed','failed','cancelled')),
               search_queries TEXT NOT NULL DEFAULT '[]', search_results INTEGER NOT NULL DEFAULT 0,
               pages_fetched INTEGER NOT NULL DEFAULT 0, qualified_count INTEGER NOT NULL DEFAULT 0,
+              contactable_count INTEGER NOT NULL DEFAULT 0, existing_count INTEGER NOT NULL DEFAULT 0,
               inserted_count INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '',
               error_message TEXT, started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL,
               updated_at TEXT NOT NULL
@@ -113,6 +114,10 @@ def init_local_database() -> None:
             db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")
             db.execute("UPDATE profiles SET username=email WHERE username IS NULL OR username=''" )
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS profiles_username_unique_idx ON profiles(username)")
+        task_run_columns = {row[1] for row in db.execute("PRAGMA table_info(task_runs)").fetchall()}
+        for column in ("contactable_count", "existing_count"):
+            if column not in task_run_columns:
+                db.execute(f"ALTER TABLE task_runs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         username = _normalize_username(os.getenv("LOCAL_ADMIN_USERNAME", "admin"))
         password = os.getenv("LOCAL_ADMIN_PASSWORD", "ChangeMe123!")
         if not username or len(password) < 6:
@@ -341,7 +346,8 @@ _LOCAL_COLUMNS = {
     "tasks": {"id", "name", "keyword", "target_count", "status", "progress_count",
               "error_message", "created_by", "started_at", "finished_at", "created_at", "updated_at"},
     "task_runs": {"id", "task_id", "keyword", "target_count", "status", "search_queries",
-                   "search_results", "pages_fetched", "qualified_count", "inserted_count", "model",
+                   "search_results", "pages_fetched", "qualified_count", "contactable_count", "existing_count",
+                   "inserted_count", "model",
                    "error_message", "started_at", "finished_at", "created_at", "updated_at"},
     "leads": {"id", "task_id", "company_name", "website", "website_domain", "business_email", "phone",
               "summary", "source_url", "industry", "status", "result", "reason", "collected_at",
@@ -658,6 +664,7 @@ def _create_task_run(task: dict[str, Any]) -> dict[str, Any]:
         "id": str(uuid.uuid4()), "task_id": task["id"], "keyword": task["keyword"],
         "target_count": int(task["target_count"]), "status": "queued", "search_queries": "[]",
         "search_results": 0, "pages_fetched": 0, "qualified_count": 0, "inserted_count": 0,
+        "contactable_count": 0, "existing_count": 0,
         "model": "", "created_at": now, "updated_at": now,
     }, prefer_return=True)
     if not rows:
@@ -843,10 +850,10 @@ def delete_staff(user_id: str) -> None:
     _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
 
 
-def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> int:
-    """保存采集结果，避免把新旧线索混在同一个 JSON 批次中。"""
+def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> tuple[int, int]:
+    """保存采集结果，并返回（新增数量，已存在数量）。"""
     if not payload:
-        return 0
+        return 0, 0
 
     # 同一轮可能返回同域名结果，保留最后一条，避免批量 upsert 的冲突行为不一致。
     by_domain = {item["website_domain"]: item for item in payload}
@@ -860,11 +867,13 @@ def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> int:
             existing_by_domain[item["website_domain"]] = existing[0]
 
     new_payload: list[dict[str, Any]] = []
+    existing_count = 0
     for domain, item in by_domain.items():
         existing = existing_by_domain.get(domain)
         if not existing:
             new_payload.append(item)
             continue
+        existing_count += 1
 
         update = dict(item)
         update.pop("id", None)
@@ -876,10 +885,10 @@ def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> int:
         _db("PATCH", "leads", query={"id": f"eq.{existing['id']}"}, body=update)
 
     if not new_payload:
-        return 0
+        return 0, existing_count
     inserted = _db("POST", "leads", query={"on_conflict": "website_domain"}, body=new_payload,
                    resolution="ignore-duplicates") or []
-    return len(inserted)
+    return len(inserted), existing_count
 
 
 def dashboard_stats() -> dict[str, Any]:
@@ -953,13 +962,17 @@ class TaskWorker:
         round_index = 0
         queries: list[str] = []
         model = ""
-        stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0}
+        stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0,
+                 "contactable": 0, "existing": 0}
+        max_empty_rounds = max(1, int(os.getenv("CRM_MAX_EMPTY_ROUNDS", "3")))
+        empty_rounds = 0
         last_error = ""
         try:
             while not self.stop_event.is_set():
                 if self._cancelled(task_id, run_id):
                     _db("PATCH", "task_runs", query={"id": f"eq.{run_id}", "status": "eq.running"}, body={
                         "status": "cancelled", "inserted_count": inserted_total,
+                        "contactable_count": stats["contactable"], "existing_count": stats["existing"],
                         "finished_at": datetime.now(timezone.utc).isoformat(),
                         "error_message": "任务被手动取消。",
                     })
@@ -967,6 +980,7 @@ class TaskWorker:
                 if inserted_total >= run_task["target_count"]:
                     self._finish(task_id, "completed", error_message=None)
                     _update_task_run(run_id, status="completed", inserted_count=inserted_total,
+                                     contactable_count=stats["contactable"], existing_count=stats["existing"],
                                      finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
                     return
 
@@ -978,7 +992,7 @@ class TaskWorker:
                         leads, round_model = self._mock_leads(round_task, round_index), "LOCAL_MOCK_FIXTURE"
                         round_queries: list[str] = []
                         round_stats = {"search_results": len(leads), "pages_fetched": len(leads),
-                                       "qualified": len(leads)}
+                                       "qualified": len(leads), "contactable": len(leads)}
                     else:
                         # 把轮次加入地区提示，让搜索服务获得新的查询上下文，避免每轮重复同一批结果。
                         round_region = f"第{round_index}轮补充搜索"
@@ -991,13 +1005,17 @@ class TaskWorker:
                     for query in round_queries:
                         if query not in queries:
                             queries.append(query)
-                    for key in stats:
+                    for key in ("search_results", "pages_fetched", "qualified"):
                         stats[key] += int(round_stats.get(key, 0))
+                    stats["contactable"] += int(round_stats.get("contactable", len(leads)))
+                    inserted_round = 0
+                    existing_round = 0
                     last_error = ""
                     _update_task_run(run_id, search_queries=queries, model=model,
                                      search_results=stats["search_results"],
                                      pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], inserted_count=inserted_total)
+                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
+                                     existing_count=stats["existing"], inserted_count=inserted_total)
                     for offset in range(0, len(leads), 20):
                         if self._cancelled(task_id, run_id):
                             return
@@ -1017,21 +1035,32 @@ class TaskWorker:
                             })
                         if not payload:
                             continue
-                        inserted_total += _save_task_leads(task_id, payload)
+                        inserted_count, existing_count = _save_task_leads(task_id, payload)
+                        inserted_total += inserted_count
+                        inserted_round += inserted_count
+                        existing_round += existing_count
+                        stats["existing"] += existing_count
                         _update_task_run(run_id, search_queries=queries, model=model,
                                          search_results=stats["search_results"],
                                          pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
+                                         contactable_count=stats["contactable"], existing_count=stats["existing"],
                                          inserted_count=inserted_total)
                         _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
                             "progress_count": inserted_total, "error_message": None,
                         })
                         if inserted_total >= run_task["target_count"]:
                             break
-                    if not leads:
+                    if inserted_round == 0:
+                        empty_rounds += 1
                         last_error = (
-                            f"本轮未找到可入库线索：搜索结果 {round_stats['search_results']} 条，"
-                            f"成功读取网页 {round_stats['pages_fetched']} 个，符合条件 {round_stats['qualified']} 条。"
+                            f"本轮新增入库 0 条：搜索结果 {round_stats.get('search_results', 0)} 条，"
+                            f"成功读取网页 {round_stats.get('pages_fetched', 0)} 个，"
+                            f"AI 符合条件 {round_stats.get('qualified', 0)} 条，"
+                            f"可入库 {round_stats.get('contactable', len(leads))} 条，"
+                            f"已存在 {existing_round} 条。"
                         )
+                    else:
+                        empty_rounds = 0
                 except Exception as exc:
                     last_error = f"第 {round_index} 轮采集失败：{str(exc)[:700]}"
                     if self._cancelled(task_id, run_id):
@@ -1049,6 +1078,7 @@ class TaskWorker:
                             "id": f"eq.{run_id}", "status": "eq.running",
                         }, body={
                             "status": "failed", "finished_at": finished_at,
+                            "contactable_count": stats["contactable"], "existing_count": stats["existing"],
                             "inserted_count": inserted_total, "error_message": message,
                         })
                         print(f"CRM task run {run_id} failed: {message}")
@@ -1059,9 +1089,25 @@ class TaskWorker:
                     self._finish(task_id, "completed", progress_count=inserted_total, error_message=None)
                     _update_task_run(run_id, status="completed", search_queries=queries, model=model,
                                      search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], inserted_count=inserted_total,
+                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
+                                     existing_count=stats["existing"], inserted_count=inserted_total,
                                      finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
                     print(f"CRM task run {run_id} completed: inserted={inserted_total} rounds={round_index}")
+                    return
+                if empty_rounds >= max_empty_rounds:
+                    message = (
+                        f"连续 {empty_rounds} 轮没有新增线索，已停止继续搜索。"
+                        f"累计搜索结果 {stats['search_results']} 条，读取网页 {stats['pages_fetched']} 个，"
+                        f"AI 符合条件 {stats['qualified']} 条，可入库 {stats['contactable']} 条，"
+                        f"已存在 {stats['existing']} 条，新增入库 {inserted_total} 条。"
+                    )
+                    self._finish(task_id, "completed", progress_count=inserted_total, error_message=message)
+                    _update_task_run(run_id, status="completed", search_queries=queries, model=model,
+                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
+                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
+                                     existing_count=stats["existing"], inserted_count=inserted_total,
+                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=message)
+                    print(f"CRM task run {run_id} stopped after {empty_rounds} empty rounds")
                     return
                 if last_error:
                     _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
@@ -1069,7 +1115,8 @@ class TaskWorker:
                     })
                     _update_task_run(run_id, search_queries=queries, model=model,
                                      search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], inserted_count=inserted_total,
+                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
+                                     existing_count=stats["existing"], inserted_count=inserted_total,
                                      error_message=last_error)
                 self.stop_event.wait(retry_delay)
         finally:
