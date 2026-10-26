@@ -200,6 +200,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"item": crm.update_lead(lead_id, self._read_json(), user_id)})
                     return
                 if method == "DELETE":
+                    if role != "admin":
+                        raise crm.CRMError("只有管理员可以删除线索。", 403)
                     crm.delete_lead(lead_id)
                     self._json({"ok": True})
                     return
@@ -232,6 +234,10 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"item": crm.update_staff(
                             staff_id, active=active, password=body.get("password")
                         )})
+                        return
+                    if method == "DELETE":
+                        crm.delete_staff(staff_id)
+                        self._json({"ok": True})
                         return
                 parts = path.strip("/").split("/")
                 if len(parts) in {3, 4} and parts[1] == "tasks":

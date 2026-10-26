@@ -6,6 +6,49 @@ import crm
 
 
 class SupabaseOwnAuthTests(unittest.TestCase):
+    def test_task_lead_save_splits_new_insert_and_existing_update(self):
+        existing = {
+            "id": "existing-id", "website_domain": "old.example",
+            "business_email": "old@example.com", "phone": "010-1234", "task_id": "old-task",
+        }
+        calls = []
+
+        def fake_db(method, resource, *, query=None, body=None, prefer_return=False, resolution=""):
+            calls.append({"method": method, "resource": resource, "query": query or {}, "body": body,
+                          "resolution": resolution})
+            if resource == "leads" and method == "GET":
+                return [existing] if query.get("website_domain") == "eq.old.example" else []
+            if resource == "leads" and method in {"PATCH", "POST"}:
+                return []
+            raise AssertionError(f"unexpected fake database operation: {method} {resource}")
+
+        payload = [
+            {"id": "new-id", "task_id": "new-task", "company_name": "旧域名更新", "website": "https://old.example",
+             "website_domain": "old.example", "business_email": "", "phone": "",
+             "summary": "summary", "source_url": "https://old.example/about", "industry": "照明",
+             "collected_at": "2026-10-26T00:00:00+00:00"},
+            {"id": "fresh-id", "task_id": "new-task", "company_name": "新域名", "website": "https://fresh.example",
+             "website_domain": "fresh.example", "business_email": "fresh@example.com", "phone": "",
+             "summary": "summary", "source_url": "https://fresh.example/about", "industry": "照明",
+             "collected_at": "2026-10-26T00:00:00+00:00"},
+        ]
+        with patch.object(crm, "_db", side_effect=fake_db):
+            crm._save_task_leads("new-task", payload)
+
+        patch_calls = [call for call in calls if call["method"] == "PATCH"]
+        self.assertEqual(len(patch_calls), 1)
+        self.assertEqual(patch_calls[0]["query"], {"id": "eq.existing-id"})
+        self.assertNotIn("id", patch_calls[0]["body"])
+        self.assertNotIn("task_id", patch_calls[0]["body"])
+        self.assertEqual(patch_calls[0]["body"]["business_email"], "old@example.com")
+        self.assertEqual(patch_calls[0]["body"]["phone"], "010-1234")
+
+        post_calls = [call for call in calls if call["method"] == "POST"]
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(len(post_calls[0]["body"]), 1)
+        self.assertEqual(post_calls[0]["body"][0]["website_domain"], "fresh.example")
+        self.assertEqual(len({frozenset(item) for item in post_calls[0]["body"]}), 1)
+
     def test_supabase_mode_uses_username_password_and_database_sessions(self):
         state = {"profiles": [], "sessions": []}
         calls = []
@@ -108,6 +151,10 @@ class SupabaseOwnAuthTests(unittest.TestCase):
             self.assertTrue(any(row["user_id"] == employee["id"] for row in state["profiles"]))
             final_session = crm.login("sales01", "newpass123")
             self.assertEqual(crm.get_user(final_session["access_token"])["username"], "sales01")
+            crm.delete_staff(employee["id"])
+            self.assertFalse(any(row["user_id"] == employee["id"] for row in state["profiles"]))
+            with self.assertRaises(crm.CRMError):
+                crm.login("sales01", "newpass123")
 
         self.assertTrue(calls)
         self.assertTrue(all(resource in {"profiles", "sessions", "tasks", "leads"}

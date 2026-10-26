@@ -835,6 +835,51 @@ def update_staff(user_id: str, *, active: bool | None = None, password: str | No
             "password_changed": password is not None}
 
 
+def delete_staff(user_id: str) -> None:
+    _get_staff_profile(user_id)
+    _db("PATCH", "tasks", query={"created_by": f"eq.{user_id}"}, body={"created_by": None})
+    _db("PATCH", "leads", query={"updated_by": f"eq.{user_id}"}, body={"updated_by": None})
+    _delete_sessions_for_user(user_id)
+    _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
+
+
+def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> None:
+    """保存采集结果，避免把新旧线索混在同一个 JSON 批次中。"""
+    if not payload:
+        return
+
+    # 同一轮可能返回同域名结果，保留最后一条，避免批量 upsert 的冲突行为不一致。
+    by_domain = {item["website_domain"]: item for item in payload}
+    existing_by_domain: dict[str, dict[str, Any]] = {}
+    for item in by_domain.values():
+        existing = _db("GET", "leads", query={
+            "website_domain": f"eq.{item['website_domain']}",
+            "select": "id,website_domain,business_email,phone,task_id", "limit": "1",
+        }) or []
+        if existing:
+            existing_by_domain[item["website_domain"]] = existing[0]
+
+    new_payload: list[dict[str, Any]] = []
+    for domain, item in by_domain.items():
+        existing = existing_by_domain.get(domain)
+        if not existing:
+            new_payload.append(item)
+            continue
+
+        update = dict(item)
+        update.pop("id", None)
+        update.pop("task_id", None)
+        if not update["business_email"]:
+            update["business_email"] = existing.get("business_email", "")
+        if not update["phone"]:
+            update["phone"] = existing.get("phone", "")
+        _db("PATCH", "leads", query={"id": f"eq.{existing['id']}"}, body=update)
+
+    if new_payload:
+        _db("POST", "leads", query={"on_conflict": "website_domain"}, body=new_payload,
+            resolution="merge-duplicates")
+
+
 def dashboard_stats() -> dict[str, Any]:
     leads = _db("GET", "leads", query={"select": "status,result,reason", "limit": "10000"}) or []
     count = lambda pred: sum(1 for row in leads if pred(row))
@@ -963,31 +1008,7 @@ class TaskWorker:
                             })
                         if not payload:
                             continue
-                        existing_by_domain: dict[str, dict[str, Any]] = {}
-                        for item in payload:
-                            if item["website_domain"] in existing_by_domain:
-                                continue
-                            existing = _db("GET", "leads", query={
-                                "website_domain": f"eq.{item['website_domain']}",
-                                "select": "id,website_domain,business_email,phone,task_id", "limit": "1",
-                            }) or []
-                            if existing:
-                                existing_by_domain[item["website_domain"]] = existing[0]
-                        new_domains = {
-                            item["website_domain"] for item in payload
-                            if item["website_domain"] not in existing_by_domain
-                        }
-                        for item in payload:
-                            existing = existing_by_domain.get(item["website_domain"])
-                            if existing:
-                                item["id"] = existing["id"]
-                                item.pop("task_id", None)
-                                if not item["business_email"]:
-                                    item["business_email"] = existing.get("business_email", "")
-                                if not item["phone"]:
-                                    item["phone"] = existing.get("phone", "")
-                        _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
-                            resolution="merge-duplicates")
+                        _save_task_leads(task_id, payload)
                         inserted_total = count_task_leads(task_id)
                         _update_task_run(run_id, search_queries=queries, model=model,
                                          search_results=stats["search_results"],

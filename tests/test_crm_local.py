@@ -111,6 +111,7 @@ class LocalCrmFlowTests(unittest.TestCase):
         }, timeout=5)
         self.assertEqual(updated.status_code, 200, updated.text)
         self.assertEqual(updated.json()["item"]["reason"], "无人接听")
+        self.assertEqual(staff_client.delete(self.base_url + f"/api/leads/{lead['id']}", timeout=5).status_code, 403)
         stats = staff_client.get(self.base_url + "/api/stats", timeout=5).json()
         self.assertEqual((stats["total"], stats["contacted"], stats["invalid"]), (3, 1, 1))
 
@@ -146,10 +147,10 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(new_staff_login.status_code, 200, new_staff_login.text)
 
         deleted = self.client.delete(self.base_url + f"/api/staff/{staff_id}", timeout=5)
-        self.assertEqual(deleted.status_code, 404, deleted.text)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
             "username": "sales01", "password": "newpass123",
-        }, timeout=5).status_code, 200)
+        }, timeout=5).status_code, 401)
 
         too_short = self.client.post(self.base_url + "/api/staff", json={
             "username": "short-password", "password": "12345",
@@ -158,6 +159,30 @@ class LocalCrmFlowTests(unittest.TestCase):
 
         self.assertEqual(self.client.post(self.base_url + "/api/auth/logout", json={}, timeout=5).status_code, 200)
         self.assertEqual(self.client.get(self.base_url + "/api/tasks", timeout=5).status_code, 401)
+
+    def test_employee_cannot_delete_lead_but_admin_can(self):
+        self.assertEqual(self.client.post(self.base_url + "/api/auth/login", json={
+            "username": "admin", "password": "TestPassword123!",
+        }, timeout=5).status_code, 200)
+        created = self.client.post(self.base_url + "/api/leads", json={
+            "company_name": "删除权限测试", "website": "https://delete-permission.example",
+        }, timeout=5)
+        self.assertEqual(created.status_code, 201, created.text)
+        lead_id = created.json()["item"]["id"]
+
+        employee = self.client.post(self.base_url + "/api/staff", json={
+            "username": "delete-check", "password": "123456",
+        }, timeout=5)
+        self.assertEqual(employee.status_code, 201, employee.text)
+        staff_client = requests.Session()
+        self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "delete-check", "password": "123456",
+        }, timeout=5).status_code, 200)
+        self.assertEqual(staff_client.delete(self.base_url + f"/api/leads/{lead_id}", timeout=5).status_code, 403)
+        self.assertEqual(self.client.delete(self.base_url + f"/api/leads/{lead_id}", timeout=5).status_code, 200)
+        self.assertFalse(any(item["id"] == lead_id for item in self.client.get(
+            self.base_url + "/api/leads", timeout=5
+        ).json()["items"]))
 
     def test_task_progress_counts_only_newly_inserted_domains(self):
         login = self.client.post(self.base_url + "/api/auth/login", json={
