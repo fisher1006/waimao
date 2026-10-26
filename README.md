@@ -13,6 +13,8 @@
 5. 真正使用公开网页 AI 采集时，设置 `LOCAL_AGENT_MODE=live`、`BRAVE_SEARCH_API_KEY`、`OPENAI_API_KEY` 和 `OPENAI_MODEL`。AI 调用由 GitHub 上的 LiteLLM Python SDK 统一封装；如使用 OpenAI-compatible 代理，可额外设置 `OPENAI_BASE_URL`，例如 `https://your-proxy.example.com/v1`。
 6. 如需导出 Excel，再配置 `NODE_BIN` 和 `NODE_MODULES`，分别指向本机 Node 可执行文件和包含 `@oai/artifact-tool` 的依赖目录。
 
+部署到 Railway 并使用 Supabase 时，将 `CRM_DATABASE` 设置为 `supabase`，并配置 `SUPABASE_URL`、`SUPABASE_SECRET_KEY`、`SUPABASE_ADMIN_USERNAME` 和 `SUPABASE_ADMIN_PASSWORD`。CRM 不使用 Supabase Auth，也不要求员工或管理员邮箱；Supabase 只作为数据库，账号、密码哈希、角色和会话都保存在独立的 `waimao` schema 中。`SUPABASE_SECRET_KEY` 只放在 Railway 后端，严禁放入前端。
+
 旧版单次搜索页在没有搜索 API Key 时，可在“公开网页 URL”框中粘贴最多 10 个公开网页；该模式仍会通过 LiteLLM 调用 AI 分析网页。CRM 的本地 mock 任务则完全离线运行。
 
 ## AI SDK

@@ -287,14 +287,15 @@ def main() -> None:
         os.environ.setdefault("COOKIE_SECURE", "false")
         crm.recover_interrupted_tasks()
         crm.worker.start()
-    elif all(os.getenv(key, "").strip() for key in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY")):
+    elif crm._database_mode() == "supabase":
+        crm.init_supabase_database()
         crm.recover_interrupted_tasks()
         crm.worker.start()
     mode = crm._database_mode()
     collector = os.getenv("LOCAL_AGENT_MODE", "mock" if mode == "local" else "live").strip().lower()
     print(f"外贸线索 CRM 已启动: http://{host}:{port}（数据库：{mode}，采集器：{collector}）")
     if mode == "local":
-        print("本地管理员账号：admin@example.com / ChangeMe123!；本地模拟数据仅用于流程验证，非真实企业线索。")
+        print("本地管理员账号：admin / ChangeMe123!；本地模拟数据仅用于流程验证，非真实企业线索。")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -20,7 +20,7 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             "CRM_DATABASE": "local",
             "CRM_SQLITE_PATH": str(Path(self.temp_dir.name) / "crm.sqlite3"),
-            "LOCAL_ADMIN_EMAIL": "admin@test.local",
+            "LOCAL_ADMIN_USERNAME": "admin",
             "LOCAL_ADMIN_PASSWORD": "TestPassword123!",
             "LOCAL_AGENT_MODE": "mock",
             "COOKIE_SECURE": "false",
@@ -45,7 +45,7 @@ class LocalCrmFlowTests(unittest.TestCase):
 
     def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
         login = self.client.post(self.base_url + "/api/auth/login", json={
-            "username": "admin@test.local", "password": "TestPassword123!",
+            "username": "admin", "password": "TestPassword123!",
         }, timeout=5)
         self.assertEqual(login.status_code, 200, login.text)
         self.assertEqual(login.json()["user"]["role"], "admin")
@@ -108,7 +108,7 @@ class LocalCrmFlowTests(unittest.TestCase):
 
     def test_task_progress_counts_only_newly_inserted_domains(self):
         login = self.client.post(self.base_url + "/api/auth/login", json={
-            "username": "admin@test.local", "password": "TestPassword123!",
+            "username": "admin", "password": "TestPassword123!",
         }, timeout=5)
         self.assertEqual(login.status_code, 200, login.text)
         shared_domain_leads = [
