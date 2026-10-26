@@ -424,12 +424,33 @@ def _local_db(method: str, resource: str, query: dict[str, str], body: Any, reso
                     raise CRMError("本地数据库写入字段无效。", 400)
                 names = list(item)
                 conflict = query.get("on_conflict", "")
-                ignore = bool(resolution and conflict == "website_domain" and resource == "leads")
-                verb = "INSERT OR IGNORE" if ignore else "INSERT"
-                db.execute(f'{verb} INTO "{resource}" ({",".join(chr(34) + key + chr(34) for key in names)}) VALUES ({",".join("?" for _ in names)})',
-                           [item[k] for k in names])
-                if db.execute("SELECT changes()").fetchone()[0]:
-                    output.append(dict(item))
+                if resolution == "merge-duplicates" and conflict == "website_domain" and resource == "leads":
+                    assignments = []
+                    for key in names:
+                        if key in {"id", "website_domain"}:
+                            continue
+                        if key in {"business_email", "phone", "summary", "source_url", "industry", "collected_at", "task_id"}:
+                            assignments.append(
+                                f'"{key}" = CASE WHEN excluded."{key}" <> \'\' THEN excluded."{key}" ELSE "leads"."{key}" END'
+                            )
+                        else:
+                            assignments.append(f'"{key}" = excluded."{key}"')
+                    db.execute(
+                        f'INSERT INTO "leads" ({",".join(chr(34) + key + chr(34) for key in names)}) '
+                        f'VALUES ({",".join("?" for _ in names)}) '
+                        f'ON CONFLICT("website_domain") DO UPDATE SET {",".join(assignments)}',
+                        [item[k] for k in names],
+                    )
+                    row = db.execute('SELECT * FROM "leads" WHERE "website_domain" = ?', (item["website_domain"],)).fetchone()
+                    if row:
+                        output.append(dict(row))
+                else:
+                    ignore = bool(resolution and conflict == "website_domain" and resource == "leads")
+                    verb = "INSERT OR IGNORE" if ignore else "INSERT"
+                    db.execute(f'{verb} INTO "{resource}" ({",".join(chr(34) + key + chr(34) for key in names)}) VALUES ({",".join("?" for _ in names)})',
+                               [item[k] for k in names])
+                    if db.execute("SELECT changes()").fetchone()[0]:
+                        output.append(dict(item))
             return output
 
         if method == "PATCH":
@@ -827,6 +848,7 @@ class TaskWorker:
             raise
         self._active_task = task_id
         inserted_total = 0
+        counted_domains: set[str] = set()
         result_note: str | None = None
         queries: list[str] = []
         model = ""
@@ -877,9 +899,38 @@ class TaskWorker:
                         "collected_at": lead.collected_at,
                     })
                 if payload:
-                    inserted = _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
-                                   resolution="ignore-duplicates") or []
-                    inserted_total += len(inserted)
+                    existing_by_domain: dict[str, dict[str, Any]] = {}
+                    for item in payload:
+                        domain = item["website_domain"]
+                        if domain in existing_by_domain:
+                            continue
+                        existing = _db("GET", "leads", query={
+                            "website_domain": f"eq.{domain}", "select": "id,website_domain,business_email,phone",
+                            "limit": "1",
+                        }) or []
+                        if existing:
+                            existing_by_domain[domain] = existing[0]
+
+                    new_domains = {
+                        item["website_domain"]
+                        for item in payload
+                        if item["website_domain"] not in existing_by_domain
+                        and item["website_domain"] not in counted_domains
+                    }
+                    for item in payload:
+                        existing = existing_by_domain.get(item["website_domain"])
+                        if not existing:
+                            continue
+                        # Upsert must not erase a contact already collected by an earlier run.
+                        item["id"] = existing["id"]
+                        if not item["business_email"]:
+                            item["business_email"] = existing.get("business_email", "")
+                        if not item["phone"]:
+                            item["phone"] = existing.get("phone", "")
+                    _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
+                        resolution="merge-duplicates")
+                    counted_domains.update(item["website_domain"] for item in payload)
+                    inserted_total += len(new_domains)
                 _update_task_run(run_id, inserted_count=inserted_total)
                 _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
                     "progress_count": inserted_total,

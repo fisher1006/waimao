@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import requests
 
-from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _plan_search_queries, _qualify_leads, _score, export_xlsx, load_dotenv, normalize_url
+from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _plan_search_queries, _qualify_leads, _score, _select_contact_links, export_xlsx, load_dotenv, normalize_url
 
 
 class LeadAgentTests(unittest.TestCase):
@@ -19,6 +19,27 @@ class LeadAgentTests(unittest.TestCase):
         email, phone = _extract_contacts(parser, "Office Phone: +86 1234 567 890")
         self.assertEqual(email, "sales@example.com")
         self.assertEqual(phone, "+861234567890")
+
+    def test_extracts_chinese_contact_labels_and_body_email(self):
+        parser = PageParser()
+        parser.feed("<title>Example Trading</title>")
+        email, phone = _extract_contacts(
+            parser,
+            "地址：杭州市上城区；联系电话：+86 20 1234 5678；邮箱：sales@example.com",
+        )
+        self.assertEqual(email, "sales@example.com")
+        self.assertEqual(phone, "+862012345678")
+
+    def test_contact_link_selection_is_model_driven_but_index_bounded(self):
+        parser = PageParser()
+        parser.feed("""
+            <a href='/news'>新闻</a>
+            <a href='/reach'>客户服务</a>
+            <a href='/contact'>联系我们</a>
+        """)
+        with patch("lead_agent._call_model_json", return_value={"contact_link_indexes": [0, 99, "1"]}):
+            selected = _select_contact_links(parser, "https://example.com/")
+        self.assertEqual(selected, ["https://example.com/contact"])
 
     def test_score_requires_industry_or_export_signal(self):
         score, reason, evidence = _score("照明灯具制造，出口到欧洲", "照明出口企业", "照明")
@@ -60,7 +81,7 @@ class LeadAgentTests(unittest.TestCase):
         self.assertIn("制造商、工厂、供应商或品牌官网", prompt)
         self.assertIn("不要只生成‘外贸进出口’", prompt)
         self.assertEqual(payload["target_region"], "广东")
-        self.assertEqual(payload["query_examples"][0], "汽配 制造商 出口 官网")
+        self.assertIn("联系电话", payload["query_examples"][0])
 
     def test_general_trade_topic_is_planned_by_ai_without_manufacturer_assumption(self):
         with patch("lead_agent._call_model_json", return_value={"queries": [
