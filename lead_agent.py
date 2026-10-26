@@ -339,13 +339,14 @@ def _qualify_leads(leads: list[Lead], topic: str, region: str) -> list[Lead]:
         qualified: list[Lead] = []
         seen: set[int] = set()
         for item in items:
-            if not isinstance(item, dict) or item.get("qualified") is not True or item.get("export_signal") is not True:
+            if not isinstance(item, dict) or item.get("qualified") is not True:
                 continue
             if general_trade_topic and (
-                item.get("is_trade_company") is not True
-                or item.get("is_logistics_provider") is True
+                item.get("is_logistics_provider") is True
                 or item.get("has_explicit_import_export_business") is not True
             ):
+                continue
+            if not general_trade_topic and item.get("export_signal") is not True:
                 continue
             index = item.get("index")
             if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index >= len(leads) or index in seen:
@@ -355,10 +356,13 @@ def _qualify_leads(leads: list[Lead], topic: str, region: str) -> list[Lead]:
             quotes = item.get("evidence_quotes", [])
             if not isinstance(quotes, list):
                 continue
+            normalized_evidence = re.sub(r"\s+", "", lead.evidence).casefold()
             verified_quotes = [
                 quote.strip()[:240]
                 for quote in quotes
-                if isinstance(quote, str) and quote.strip() and quote.strip().casefold() in lead.evidence.casefold()
+                if isinstance(quote, str)
+                and quote.strip()
+                and re.sub(r"\s+", "", quote).casefold() in normalized_evidence
             ][:3]
             if not verified_quotes:
                 continue
