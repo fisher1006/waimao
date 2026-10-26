@@ -98,6 +98,43 @@ class LocalCrmFlowTests(unittest.TestCase):
         stats = staff_client.get(self.base_url + "/api/stats", timeout=5).json()
         self.assertEqual((stats["total"], stats["contacted"], stats["invalid"]), (3, 1, 1))
 
+        staff_id = staff_list.json()["items"][0]["id"]
+        disabled = self.client.patch(self.base_url + f"/api/staff/{staff_id}", json={
+            "active": False,
+        }, timeout=5)
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        self.assertEqual(staff_client.get(self.base_url + "/api/auth/session", timeout=5).status_code, 401)
+        self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "sales01", "password": "123456",
+        }, timeout=5).status_code, 401)
+
+        enabled = self.client.patch(self.base_url + f"/api/staff/{staff_id}", json={
+            "active": True,
+        }, timeout=5)
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        staff_login = staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "sales01", "password": "123456",
+        }, timeout=5)
+        self.assertEqual(staff_login.status_code, 200, staff_login.text)
+        changed = self.client.patch(self.base_url + f"/api/staff/{staff_id}", json={
+            "password": "newpass123",
+        }, timeout=5)
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(staff_client.get(self.base_url + "/api/auth/session", timeout=5).status_code, 401)
+        self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "sales01", "password": "123456",
+        }, timeout=5).status_code, 401)
+        new_staff_login = staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "sales01", "password": "newpass123",
+        }, timeout=5)
+        self.assertEqual(new_staff_login.status_code, 200, new_staff_login.text)
+
+        deleted = self.client.delete(self.base_url + f"/api/staff/{staff_id}", timeout=5)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
+            "username": "sales01", "password": "newpass123",
+        }, timeout=5).status_code, 401)
+
         too_short = self.client.post(self.base_url + "/api/staff", json={
             "username": "short-password", "password": "12345",
         }, timeout=5)
@@ -139,6 +176,55 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(task["progress_count"], 1)
         leads = self.client.get(self.base_url + "/api/leads", timeout=5).json()["items"]
         self.assertEqual(sum(item["website_domain"] == "same.example" for item in leads), 1)
+
+    def test_each_task_run_keeps_keyword_snapshot_and_counts(self):
+        login = self.client.post(self.base_url + "/api/auth/login", json={
+            "username": "admin", "password": "TestPassword123!",
+        }, timeout=5)
+        self.assertEqual(login.status_code, 200, login.text)
+        created = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "关键词快照测试", "keyword": "泛行业关键词 A", "target_count": 2,
+        }, timeout=5)
+        self.assertEqual(created.status_code, 201, created.text)
+        task_id = created.json()["item"]["id"]
+
+        def wait_for_terminal():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                task = next(item for item in self.client.get(
+                    self.base_url + "/api/tasks", timeout=5
+                ).json()["items"] if item["id"] == task_id)
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    return task
+                time.sleep(0.03)
+            self.fail("任务未在测试期限内结束")
+
+        self.assertEqual(self.client.post(
+            self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5
+        ).status_code, 202)
+        first = wait_for_terminal()
+        self.assertEqual(first["progress_count"], 2)
+
+        edited = self.client.patch(self.base_url + f"/api/tasks/{task_id}", json={
+            "keyword": "泛行业关键词 B",
+        }, timeout=5)
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(self.client.post(
+            self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5
+        ).status_code, 202)
+        second = wait_for_terminal()
+        self.assertEqual(second["progress_count"], 0)
+
+        runs = self.client.get(self.base_url + f"/api/tasks/{task_id}/runs", timeout=5)
+        self.assertEqual(runs.status_code, 200, runs.text)
+        records = runs.json()["items"]
+        self.assertEqual(len(records), 2)
+        self.assertEqual({record["keyword"] for record in records}, {
+            "泛行业关键词 A", "泛行业关键词 B",
+        })
+        self.assertTrue(all(record["status"] == "completed" for record in records))
+        inserted_by_keyword = {record["keyword"]: record["inserted_count"] for record in records}
+        self.assertEqual(inserted_by_keyword, {"泛行业关键词 A": 2, "泛行业关键词 B": 0})
 
 
 if __name__ == "__main__":

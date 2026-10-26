@@ -61,6 +61,7 @@ def init_local_database() -> None:
             CREATE TABLE IF NOT EXISTS profiles (
               user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, role TEXT NOT NULL
                 CHECK(role IN ('admin','employee')), password_hash TEXT NOT NULL,
+              active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sessions (
@@ -76,6 +77,18 @@ def init_local_database() -> None:
               started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS tasks_status_created_idx ON tasks(status, created_at);
+            CREATE TABLE IF NOT EXISTS task_runs (
+              id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+              keyword TEXT NOT NULL, target_count INTEGER NOT NULL,
+              status TEXT NOT NULL DEFAULT 'queued'
+                CHECK(status IN ('queued','running','completed','failed','cancelled')),
+              search_queries TEXT NOT NULL DEFAULT '[]', search_results INTEGER NOT NULL DEFAULT 0,
+              pages_fetched INTEGER NOT NULL DEFAULT 0, qualified_count INTEGER NOT NULL DEFAULT 0,
+              inserted_count INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '',
+              error_message TEXT, started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS task_runs_task_created_idx ON task_runs(task_id, created_at);
             CREATE TABLE IF NOT EXISTS leads (
               id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
               company_name TEXT NOT NULL, website TEXT NOT NULL, website_domain TEXT NOT NULL UNIQUE,
@@ -93,6 +106,9 @@ def init_local_database() -> None:
             CREATE INDEX IF NOT EXISTS leads_task_idx ON leads(task_id);
         """)
         profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
+        if "active" not in profile_columns:
+            db.execute("ALTER TABLE profiles ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            profile_columns.add("active")
         if "username" not in profile_columns:
             db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")
             db.execute("UPDATE profiles SET username=email WHERE username IS NULL OR username=''" )
@@ -108,7 +124,8 @@ def init_local_database() -> None:
             profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
             profile = {
                 "user_id": user_id, "username": username, "role": "admin",
-                "password_hash": _password_hash(password), "created_at": now, "updated_at": now,
+                "password_hash": _password_hash(password), "active": 1,
+                "created_at": now, "updated_at": now,
             }
             # 旧本地数据库可能仍有历史 email 非空列；它不参与认证，只为避免启动时破坏旧数据。
             if "email" in profile_columns:
@@ -205,13 +222,15 @@ def login(username: str, password: str) -> dict[str, Any]:
     if _database_mode() == "local":
         with _connect_local() as db:
             user = db.execute("SELECT * FROM profiles WHERE lower(username)=?", (username,)).fetchone()
-        if not user or not _password_matches(password, user["password_hash"]):
+        if (not user or not user["active"]
+                or not _password_matches(password, user["password_hash"])):
             raise CRMError("账号或密码错误。", 401)
         return _create_session(user["user_id"])
     profiles = _db("GET", "profiles", query={
-        "select": "user_id,username,role,password_hash", "username": f"eq.{username}", "limit": "1",
+            "select": "user_id,username,role,password_hash,active", "username": f"eq.{username}", "limit": "1",
     }) or []
-    if not profiles or not _password_matches(password, profiles[0].get("password_hash", "")):
+    if (not profiles or not profiles[0].get("active", True)
+            or not _password_matches(password, profiles[0].get("password_hash", ""))):
         raise CRMError("账号或密码错误。", 401)
     return _create_session(profiles[0]["user_id"])
 
@@ -240,7 +259,7 @@ def get_user(access_token: str) -> dict[str, Any]:
             row = db.execute("""
               SELECT p.user_id AS id,p.username,p.role AS crm_role,s.expires_at
               FROM sessions s JOIN profiles p ON p.user_id=s.user_id
-              WHERE s.access_token=?
+              WHERE s.access_token=? AND p.active=1
             """, (access_token,)).fetchone()
         if not row or row["expires_at"] <= int(time.time()):
             if row:
@@ -256,9 +275,10 @@ def get_user(access_token: str) -> dict[str, Any]:
             _db("DELETE", "sessions", query={"access_token": f"eq.{access_token}"})
         raise CRMError("登录已过期，请重新登录。", 401)
     profiles = _db("GET", "profiles", query={
-        "select": "user_id,username,role", "user_id": f"eq.{sessions[0]['user_id']}", "limit": "1",
+        "select": "user_id,username,role,active", "user_id": f"eq.{sessions[0]['user_id']}", "limit": "1",
     }) or []
-    if not profiles or profiles[0].get("role") not in {"admin", "employee"}:
+    if (not profiles or profiles[0].get("role") not in {"admin", "employee"}
+            or not profiles[0].get("active", True)):
         raise CRMError("账号尚未分配 CRM 角色，请联系管理员。", 403)
     profile = profiles[0]
     return {
@@ -285,6 +305,15 @@ def _db(method: str, resource: str, *, query: dict[str, str] | None = None, body
     return result
 
 
+def _delete_sessions_for_user(user_id: str) -> None:
+    """按数据库模式撤销账号的全部会话。"""
+    if _database_mode() == "local":
+        with _connect_local() as db:
+            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        return
+    _db("DELETE", "sessions", query={"user_id": f"eq.{user_id}"})
+
+
 def init_supabase_database() -> None:
     """初始化 Supabase 中的 CRM 管理员，不依赖 Supabase Auth。"""
     if _database_mode() != "supabase":
@@ -294,22 +323,26 @@ def init_supabase_database() -> None:
     if not username or any(char.isspace() for char in username) or len(password) < 6:
         raise CRMError("Supabase 模式需要配置 SUPABASE_ADMIN_USERNAME，且管理员密码至少 6 位。", 500)
     profiles = _db("GET", "profiles", query={
-        "select": "user_id,username,role", "username": f"eq.{username}", "limit": "1",
+        "select": "user_id,username,role,active", "username": f"eq.{username}", "limit": "1",
     }) or []
     if not profiles:
         now = datetime.now(timezone.utc).isoformat()
         _db("POST", "profiles", body={
             "user_id": str(uuid.uuid4()), "username": username, "role": "admin",
-            "password_hash": _password_hash(password), "created_at": now, "updated_at": now,
+            "password_hash": _password_hash(password), "active": True,
+            "created_at": now, "updated_at": now,
         })
     elif profiles[0].get("role") != "admin":
         raise CRMError("SUPABASE_ADMIN_USERNAME 已被普通员工账号占用，请更换管理员账号。", 500)
 
 
 _LOCAL_COLUMNS = {
-    "profiles": {"user_id", "username", "role", "password_hash", "created_at", "updated_at"},
+    "profiles": {"user_id", "username", "role", "password_hash", "active", "created_at", "updated_at"},
     "tasks": {"id", "name", "keyword", "target_count", "status", "progress_count",
               "error_message", "created_by", "started_at", "finished_at", "created_at", "updated_at"},
+    "task_runs": {"id", "task_id", "keyword", "target_count", "status", "search_queries",
+                   "search_results", "pages_fetched", "qualified_count", "inserted_count", "model",
+                   "error_message", "started_at", "finished_at", "created_at", "updated_at"},
     "leads": {"id", "task_id", "company_name", "website", "website_domain", "business_email", "phone",
               "summary", "source_url", "industry", "status", "result", "reason", "collected_at",
               "updated_at", "updated_by"},
@@ -511,13 +544,54 @@ def list_tasks() -> list[dict[str, Any]]:
     return _db("GET", "tasks", query={"select": "*", "order": "created_at.desc", "limit": "200"}) or []
 
 
+def _present_task_run(row: dict[str, Any]) -> dict[str, Any]:
+    result = dict(row)
+    raw_queries = result.get("search_queries", "[]")
+    if isinstance(raw_queries, str):
+        try:
+            parsed = json.loads(raw_queries)
+        except (TypeError, ValueError):
+            parsed = []
+        result["search_queries"] = parsed if isinstance(parsed, list) else []
+    return result
+
+
+def list_task_runs(task_id: str) -> list[dict[str, Any]]:
+    get_task(task_id)
+    rows = _db("GET", "task_runs", query={
+        "task_id": f"eq.{task_id}", "select": "*", "order": "created_at.desc", "limit": "100",
+    }) or []
+    return [_present_task_run(row) for row in rows]
+
+
+def _create_task_run(task: dict[str, Any]) -> dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    rows = _db("POST", "task_runs", body={
+        "id": str(uuid.uuid4()), "task_id": task["id"], "keyword": task["keyword"],
+        "target_count": int(task["target_count"]), "status": "queued", "search_queries": "[]",
+        "search_results": 0, "pages_fetched": 0, "qualified_count": 0, "inserted_count": 0,
+        "model": "", "created_at": now, "updated_at": now,
+    }, prefer_return=True)
+    if not rows:
+        raise CRMError("无法创建任务运行记录。", 500)
+    return _present_task_run(rows[0])
+
+
+def _update_task_run(run_id: str, **fields: Any) -> dict[str, Any] | None:
+    if "search_queries" in fields and not isinstance(fields["search_queries"], str):
+        fields["search_queries"] = json.dumps(fields["search_queries"], ensure_ascii=False)
+    rows = _db("PATCH", "task_runs", query={"id": f"eq.{run_id}", "select": "*"}, body=fields,
+                prefer_return=True)
+    return _present_task_run(rows[0]) if rows else None
+
+
 def list_staff() -> list[dict[str, Any]]:
     rows = _db("GET", "profiles", query={
-        "select": "user_id,username,role,created_at", "role": "eq.employee",
+        "select": "user_id,username,role,active,created_at", "role": "eq.employee",
         "order": "created_at.desc", "limit": "500",
     }) or []
     return [{"id": row["user_id"], "username": row["username"], "role": row["role"],
-             "created_at": row.get("created_at")} for row in rows]
+             "active": bool(row.get("active", True)), "created_at": row.get("created_at")} for row in rows]
 
 
 def create_task(data: dict[str, Any], user_id: str) -> dict[str, Any]:
@@ -568,12 +642,19 @@ def recover_interrupted_tasks() -> None:
     _db("PATCH", "tasks", query={"status": "eq.running"}, body={
         "status": "queued", "error_message": "服务重启，任务已重新排队。", "finished_at": None,
     })
+    interrupted = _db("GET", "task_runs", query={
+        "status": "eq.running", "select": "id", "limit": "500",
+    }) or []
+    for run in interrupted:
+        _update_task_run(run["id"], status="queued", started_at=None,
+                         error_message="服务重启，运行记录已重新排队。")
 
 
 def start_task(task_id: str) -> dict[str, Any]:
     current = get_task(task_id)
     if current["status"] in {"queued", "running"}:
         return current
+    _create_task_run(current)
     rows = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "select": "*"}, body={
         "status": "queued", "progress_count": 0, "error_message": None,
         "started_at": None, "finished_at": None,
@@ -588,6 +669,10 @@ def cancel_task(task_id: str) -> dict[str, Any]:
     rows = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "select": "*"}, body={
         "status": "cancelled", "finished_at": datetime.now(timezone.utc).isoformat(),
     }, prefer_return=True)
+    for run in list_task_runs(task_id):
+        if run["status"] in {"queued", "running"}:
+            _update_task_run(run["id"], status="cancelled", finished_at=datetime.now(timezone.utc).isoformat(),
+                             error_message="任务被手动取消。")
     return rows[0]
 
 
@@ -603,7 +688,8 @@ def create_staff(username: str, password: str) -> dict[str, Any]:
                 profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
                 profile = {
                     "user_id": user_id, "username": username, "role": "employee",
-                    "password_hash": _password_hash(password), "created_at": now, "updated_at": now,
+                    "password_hash": _password_hash(password), "active": 1,
+                    "created_at": now, "updated_at": now,
                 }
                 if "email" in profile_columns:
                     profile["email"] = f"{user_id}@legacy.invalid"
@@ -619,13 +705,54 @@ def create_staff(username: str, password: str) -> dict[str, Any]:
     try:
         rows = _db("POST", "profiles", body={
             "user_id": user_id, "username": username, "role": "employee",
-            "password_hash": _password_hash(password), "created_at": now, "updated_at": now,
+            "password_hash": _password_hash(password), "active": True,
+            "created_at": now, "updated_at": now,
         }, prefer_return=True)
     except CRMError as exc:
         if exc.status in {409, 422}:
             raise CRMError("该账号已存在。", 409) from exc
         raise
-    return {"id": (rows[0].get("user_id") if rows else user_id), "username": username, "role": "employee"}
+    return {"id": (rows[0].get("user_id") if rows else user_id), "username": username,
+            "role": "employee", "active": True}
+
+
+def _get_staff_profile(user_id: str) -> dict[str, Any]:
+    rows = _db("GET", "profiles", query={
+        "select": "user_id,username,role,active", "user_id": f"eq.{user_id}", "limit": "1",
+    }) or []
+    if not rows:
+        raise CRMError("员工账号不存在。", 404)
+    if rows[0].get("role") != "employee":
+        raise CRMError("不能操作管理员账号。", 403)
+    return rows[0]
+
+
+def update_staff(user_id: str, *, active: bool | None = None, password: str | None = None) -> dict[str, Any]:
+    profile = _get_staff_profile(user_id)
+    body: dict[str, Any] = {}
+    if active is not None:
+        body["active"] = bool(active)
+    if password is not None:
+        password = password.strip()
+        if len(password) < 6:
+            raise CRMError("密码至少 6 位。")
+        body["password_hash"] = _password_hash(password)
+    if not body:
+        raise CRMError("没有可更新的字段。")
+    body["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _db("PATCH", "profiles", query={"user_id": f"eq.{user_id}"}, body=body)
+    if active is False or password is not None:
+        _delete_sessions_for_user(user_id)
+    return {**profile, **({"active": bool(active)} if active is not None else {}),
+            "password_changed": password is not None}
+
+
+def delete_staff(user_id: str) -> None:
+    _get_staff_profile(user_id)
+    _db("PATCH", "tasks", query={"created_by": f"eq.{user_id}"}, body={"created_by": None})
+    _db("PATCH", "leads", query={"updated_by": f"eq.{user_id}"}, body={"updated_by": None})
+    _delete_sessions_for_user(user_id)
+    _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
 
 
 def dashboard_stats() -> dict[str, Any]:
@@ -674,32 +801,64 @@ class TaskWorker:
 
     def _execute(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
+        runs = _db("GET", "task_runs", query={
+            "task_id": f"eq.{task_id}", "status": "eq.queued", "select": "*",
+            "order": "created_at.desc", "limit": "1",
+        }) or []
+        run = _present_task_run(runs[0]) if runs else _create_task_run(task)
+        run_id = run["id"]
         claimed = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.queued", "select": "id"}, body={
             "status": "running", "started_at": datetime.now(timezone.utc).isoformat(), "error_message": None,
         }, prefer_return=True)
         if not claimed:
             return
+        run_started_at = datetime.now(timezone.utc).isoformat()
+        try:
+            _update_task_run(run_id, status="running", started_at=run_started_at, finished_at=None,
+                             error_message=None)
+        except Exception as exc:
+            error_message = str(exc)[:1000]
+            try:
+                self._finish(task_id, "failed", error_message=error_message)
+                _update_task_run(run_id, status="failed", finished_at=datetime.now(timezone.utc).isoformat(),
+                                 error_message=error_message)
+            except Exception as finalize_exc:
+                print(f"CRM task run {run_id} could not record startup failure: {str(finalize_exc)[:300]}")
+            raise
         self._active_task = task_id
         inserted_total = 0
         result_note: str | None = None
+        queries: list[str] = []
+        model = ""
+        stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0}
         try:
+            run_task = {**task, "keyword": run["keyword"], "target_count": run["target_count"]}
             collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
             if collector_mode == "mock":
-                leads, model = self._mock_leads(task), "LOCAL_MOCK_FIXTURE"
+                leads, model = self._mock_leads(run_task), "LOCAL_MOCK_FIXTURE"
                 stats = {"search_results": len(leads), "pages_fetched": len(leads), "qualified": len(leads)}
             else:
-                leads, queries, model, stats = run_ai_lead_agent_detailed(task["keyword"], "", task["target_count"])
-                if not leads:
-                    result_note = (
-                        f"未找到可入库线索：搜索结果 {stats['search_results']} 条，"
-                        f"成功读取网页 {stats['pages_fetched']} 个，符合行业及出口证据要求 {stats['qualified']} 条。"
-                    )
-                    if not stats["search_results"]:
-                        result_note += " 请检查搜索 API 返回及关键词。"
-                    elif not stats["pages_fetched"]:
-                        result_note += " 搜索结果网页无法读取或被站点策略阻止，可尝试更具体关键词。"
-                    else:
-                        result_note += " 可扩大关键词范围或调整为具体产品词后重试。"
+                leads, queries, model, stats = run_ai_lead_agent_detailed(
+                    run_task["keyword"], "", run_task["target_count"]
+                )
+            _update_task_run(run_id, search_queries=queries, model=model,
+                             search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
+                             qualified_count=stats["qualified"])
+            print(
+                f"CRM task run {run_id} started: task={task_id} keyword={run_task['keyword']!r} "
+                f"target={run_task['target_count']} model={model} queries={json.dumps(queries, ensure_ascii=False)}"
+            )
+            if not leads and collector_mode != "mock":
+                result_note = (
+                    f"未找到可入库线索：搜索结果 {stats['search_results']} 条，"
+                    f"成功读取网页 {stats['pages_fetched']} 个，符合行业及出口证据要求 {stats['qualified']} 条。"
+                )
+                if not stats["search_results"]:
+                    result_note += " 请检查搜索 API 返回及关键词。"
+                elif not stats["pages_fetched"]:
+                    result_note += " 搜索结果网页无法读取或被站点策略阻止，可尝试更具体关键词。"
+                else:
+                    result_note += " 可扩大关键词范围或调整为具体产品词后重试。"
             for offset in range(0, len(leads), 20):
                 if self._cancelled(task_id):
                     return
@@ -721,19 +880,34 @@ class TaskWorker:
                     inserted = _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
                                    resolution="ignore-duplicates") or []
                     inserted_total += len(inserted)
+                _update_task_run(run_id, inserted_count=inserted_total)
                 _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
                     "progress_count": inserted_total,
                 })
             completed = self._cancelled(task_id)
             if not completed:
                 self._finish(task_id, "completed", error_message=result_note)
+                _update_task_run(run_id, status="completed", inserted_count=inserted_total,
+                                 finished_at=datetime.now(timezone.utc).isoformat(), error_message=result_note)
+            else:
+                _update_task_run(run_id, status="cancelled", inserted_count=inserted_total,
+                                 finished_at=datetime.now(timezone.utc).isoformat(),
+                                 error_message="任务被手动取消。")
             print(
-                f"CRM task {task_id} {'cancelled' if completed else 'completed'} via {model}: "
+                f"CRM task run {run_id} {'cancelled' if completed else 'completed'}: "
                 f"search_results={stats['search_results']} pages_fetched={stats['pages_fetched']} "
-                f"qualified={stats['qualified']} inserted={inserted_total} queries={len(queries) if collector_mode != 'mock' else 0}"
+                f"qualified={stats['qualified']} inserted={inserted_total} "
+                f"keyword={run_task['keyword']!r} queries={len(queries)} model={model}"
             )
         except Exception as exc:
-            self._finish(task_id, "failed", error_message=str(exc)[:1000])
+            error_message = str(exc)[:1000]
+            self._finish(task_id, "failed", error_message=error_message)
+            _update_task_run(run_id, status="failed", model=model,
+                             search_queries=queries, search_results=stats["search_results"],
+                             pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
+                             inserted_count=inserted_total, finished_at=datetime.now(timezone.utc).isoformat(),
+                             error_message=error_message)
+            print(f"CRM task run {run_id} failed: keyword={run['keyword']!r} error={error_message[:300]}")
         finally:
             self._active_task = None
 

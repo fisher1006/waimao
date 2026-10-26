@@ -173,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True})
                     return
 
-            if path.startswith("/api/tasks") or path == "/api/staff":
+            if path.startswith("/api/tasks") or path == "/api/staff" or path.startswith("/api/staff/"):
                 if role != "admin":
                     raise crm.CRMError("只有管理员可以管理采集任务和员工账号。", 403)
                 if method == "GET" and path == "/api/staff":
@@ -189,10 +189,30 @@ class Handler(BaseHTTPRequestHandler):
                     body = self._read_json()
                     self._json({"item": crm.create_staff(str(body.get("username", "")), str(body.get("password", "")))}, 201)
                     return
+                if path.startswith("/api/staff/"):
+                    staff_id = path.removeprefix("/api/staff/")
+                    if "/" in staff_id or not staff_id:
+                        raise crm.CRMError("请求地址无效。", 404)
+                    if method == "PATCH":
+                        body = self._read_json()
+                        active = body.get("active") if "active" in body else None
+                        if active is not None and not isinstance(active, bool):
+                            raise crm.CRMError("启用状态必须是布尔值。")
+                        self._json({"item": crm.update_staff(
+                            staff_id, active=active, password=body.get("password")
+                        )})
+                        return
+                    if method == "DELETE":
+                        crm.delete_staff(staff_id)
+                        self._json({"ok": True})
+                        return
                 parts = path.strip("/").split("/")
                 if len(parts) in {3, 4} and parts[1] == "tasks":
                     task_id = parts[2]
                     action = parts[3] if len(parts) == 4 else ""
+                    if action == "runs" and method == "GET":
+                        self._json({"items": crm.list_task_runs(task_id)})
+                        return
                     if action == "start" and method == "POST":
                         self._json({"item": crm.start_task(task_id)}, 202)
                         return
