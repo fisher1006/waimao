@@ -11,7 +11,7 @@ import requests
 
 import crm
 from app import Handler
-from lead_agent import Lead
+from lead_agent import Lead, load_dotenv
 
 
 class LocalCrmFlowTests(unittest.TestCase):
@@ -44,6 +44,7 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
+        load_dotenv()
         node_bin = os.getenv("NODE_BIN", "node")
         node_modules = os.getenv("NODE_MODULES", "")
         if not os.path.isfile(node_bin) or not os.path.isdir(os.path.join(node_modules, "@oai", "artifact-tool")):
