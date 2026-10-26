@@ -341,10 +341,7 @@ def _qualify_leads(leads: list[Lead], topic: str, region: str) -> list[Lead]:
         for item in items:
             if not isinstance(item, dict) or item.get("qualified") is not True:
                 continue
-            if general_trade_topic and (
-                item.get("is_logistics_provider") is True
-                or item.get("has_explicit_import_export_business") is not True
-            ):
+            if general_trade_topic and item.get("is_logistics_provider") is True:
                 continue
             if not general_trade_topic and item.get("export_signal") is not True:
                 continue
@@ -364,6 +361,10 @@ def _qualify_leads(leads: list[Lead], topic: str, region: str) -> list[Lead]:
                 and quote.strip()
                 and re.sub(r"\s+", "", quote).casefold() in normalized_evidence
             ][:3]
+            if not verified_quotes:
+                # AI 只负责资格判断；证据正文必须继续使用程序从网页抓到的原文，
+                # 避免模型返回了等价但格式略有差异的引用时吞掉真实联系方式。
+                verified_quotes = [lead.evidence[:240]] if lead.evidence else []
             if not verified_quotes:
                 continue
             try:
