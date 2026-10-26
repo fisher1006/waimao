@@ -276,6 +276,92 @@ class LocalCrmFlowTests(unittest.TestCase):
         inserted_by_keyword = {record["keyword"]: record["inserted_count"] for record in records}
         self.assertEqual(inserted_by_keyword, {"泛行业关键词 A": 2, "泛行业关键词 B": 4})
 
+    def test_cancelled_run_does_not_block_immediate_retry(self):
+        self.assertEqual(self.client.post(self.base_url + "/api/auth/login", json={
+            "username": "admin", "password": "TestPassword123!",
+        }, timeout=5).status_code, 200)
+        task_id = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "取消后重跑", "keyword": "工业照明", "target_count": 1,
+        }, timeout=5).json()["item"]["id"]
+
+        entered_first_call = threading.Event()
+        release_first_call = threading.Event()
+        call_count = 0
+
+        def collect(keyword, region, target_count):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                entered_first_call.set()
+                self.assertTrue(release_first_call.wait(timeout=5))
+                raise RuntimeError("旧运行已取消")
+            now = "2026-10-26T00:00:00+00:00"
+            lead = Lead(
+                company="重跑企业", website="https://retry.example", location="",
+                industry=keyword, public_business_email="sales@retry.example", public_business_phone="",
+                score=10, score_reason="测试", evidence="测试", source_url="https://retry.example/about",
+                contact_source_url="", collected_at=now,
+            )
+            return [lead], [], "TEST_MODEL", {"search_results": 1, "pages_fetched": 1, "qualified": 1}
+
+        with patch.dict(os.environ, {"LOCAL_AGENT_MODE": "live"}), patch.object(
+            crm, "run_ai_lead_agent_detailed", side_effect=collect
+        ):
+            started = self.client.post(self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5)
+            self.assertEqual(started.status_code, 202, started.text)
+            self.assertTrue(entered_first_call.wait(timeout=5))
+            cancelled = self.client.post(
+                self.base_url + f"/api/tasks/{task_id}/cancel", json={}, timeout=5
+            )
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            restarted = self.client.post(
+                self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5
+            )
+            self.assertEqual(restarted.status_code, 202, restarted.text)
+            release_first_call.set()
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                task = next(item for item in self.client.get(
+                    self.base_url + "/api/tasks", timeout=5
+                ).json()["items"] if item["id"] == task_id)
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(0.03)
+
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(call_count, 2)
+        runs = self.client.get(self.base_url + f"/api/tasks/{task_id}/runs", timeout=5).json()["items"]
+        self.assertEqual({run["status"] for run in runs}, {"cancelled", "completed"})
+
+    def test_insufficient_provider_balance_fails_without_retry_loop(self):
+        self.assertEqual(self.client.post(self.base_url + "/api/auth/login", json={
+            "username": "admin", "password": "TestPassword123!",
+        }, timeout=5).status_code, 200)
+        task_id = self.client.post(self.base_url + "/api/tasks", json={
+            "name": "余额错误停止重试", "keyword": "工业照明", "target_count": 1,
+        }, timeout=5).json()["item"]["id"]
+        with patch.dict(os.environ, {"LOCAL_AGENT_MODE": "live"}), patch.object(
+            crm, "run_ai_lead_agent_detailed", side_effect=RuntimeError("Insufficient account balance")
+        ) as collect:
+            self.assertEqual(self.client.post(
+                self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5
+            ).status_code, 202)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                task = next(item for item in self.client.get(
+                    self.base_url + "/api/tasks", timeout=5
+                ).json()["items"] if item["id"] == task_id)
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(0.03)
+
+        self.assertEqual(task["status"], "failed", task)
+        self.assertIn("余额不足", task["error_message"])
+        self.assertEqual(collect.call_count, 1)
+        run = self.client.get(self.base_url + f"/api/tasks/{task_id}/runs", timeout=5).json()["items"][0]
+        self.assertEqual(run["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

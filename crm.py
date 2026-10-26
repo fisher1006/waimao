@@ -955,10 +955,12 @@ class TaskWorker:
         last_error = ""
         try:
             while not self.stop_event.is_set():
-                if self._cancelled(task_id):
-                    _update_task_run(run_id, status="cancelled", inserted_count=inserted_total,
-                                     finished_at=datetime.now(timezone.utc).isoformat(),
-                                     error_message="任务被手动取消。")
+                if self._cancelled(task_id, run_id):
+                    _db("PATCH", "task_runs", query={"id": f"eq.{run_id}", "status": "eq.running"}, body={
+                        "status": "cancelled", "inserted_count": inserted_total,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "error_message": "任务被手动取消。",
+                    })
                     return
                 inserted_total = count_task_leads(task_id)
                 if inserted_total >= run_task["target_count"]:
@@ -982,6 +984,8 @@ class TaskWorker:
                         leads, round_queries, round_model, round_stats = run_ai_lead_agent_detailed(
                             run_task["keyword"], round_region, remaining
                         )
+                    if self._cancelled(task_id, run_id):
+                        return
                     model = round_model or model
                     for query in round_queries:
                         if query not in queries:
@@ -990,8 +994,8 @@ class TaskWorker:
                         stats[key] += int(round_stats.get(key, 0))
                     last_error = ""
                     for offset in range(0, len(leads), 20):
-                        if self._cancelled(task_id):
-                            break
+                        if self._cancelled(task_id, run_id):
+                            return
                         payload = []
                         for lead in leads[offset:offset + 20]:
                             domain = normalized_domain(lead.website)
@@ -1026,6 +1030,25 @@ class TaskWorker:
                         )
                 except Exception as exc:
                     last_error = f"第 {round_index} 轮采集失败：{str(exc)[:700]}"
+                    if self._cancelled(task_id, run_id):
+                        return
+                    if _is_permanent_provider_error(exc):
+                        message = "AI 服务账户余额不足，请充值或切换可用账户后重新运行。"
+                        finished_at = datetime.now(timezone.utc).isoformat()
+                        _db("PATCH", "tasks", query={
+                            "id": f"eq.{task_id}", "status": "eq.running",
+                        }, body={
+                            "status": "failed", "finished_at": finished_at,
+                            "progress_count": inserted_total, "error_message": message,
+                        })
+                        _db("PATCH", "task_runs", query={
+                            "id": f"eq.{run_id}", "status": "eq.running",
+                        }, body={
+                            "status": "failed", "finished_at": finished_at,
+                            "inserted_count": inserted_total, "error_message": message,
+                        })
+                        print(f"CRM task run {run_id} failed: {message}")
+                        return
                     print(f"CRM task run {run_id} retrying: {last_error[:300]}")
 
                 inserted_total = count_task_leads(task_id)
@@ -1074,14 +1097,21 @@ class TaskWorker:
             ))
         return leads
 
-    def _cancelled(self, task_id: str) -> bool:
-        rows = _db("GET", "tasks", query={"id": f"eq.{task_id}", "select": "status", "limit": "1"}) or []
-        return not rows or rows[0].get("status") == "cancelled"
+    def _cancelled(self, task_id: str, run_id: str) -> bool:
+        tasks = _db("GET", "tasks", query={"id": f"eq.{task_id}", "select": "status", "limit": "1"}) or []
+        runs = _db("GET", "task_runs", query={"id": f"eq.{run_id}", "select": "status", "limit": "1"}) or []
+        return (not tasks or tasks[0].get("status") != "running"
+                or not runs or runs[0].get("status") != "running")
 
     @staticmethod
     def _finish(task_id: str, status: str, **fields: Any) -> None:
         body = {"status": status, "finished_at": datetime.now(timezone.utc).isoformat(), **fields}
         _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body=body)
+
+
+def _is_permanent_provider_error(error: Exception) -> bool:
+    message = str(error).casefold()
+    return "insufficient account balance" in message or "insufficient_quota" in message
 
 
 worker = TaskWorker()
