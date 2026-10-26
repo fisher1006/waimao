@@ -105,13 +105,9 @@ class SupabaseOwnAuthTests(unittest.TestCase):
                 crm.login("sales01", "123456")
             employee_session = crm.login("sales01", "newpass123")
 
-            crm.delete_staff(employee["id"])
-            self.assertFalse(any(row["user_id"] == employee["id"] for row in state["sessions"]))
-            self.assertFalse(any(row["user_id"] == employee["id"] for row in state["profiles"]))
-            with self.assertRaises(crm.CRMError):
-                crm.get_user(employee_session["access_token"])
-            with self.assertRaises(crm.CRMError):
-                crm.login("sales01", "newpass123")
+            self.assertTrue(any(row["user_id"] == employee["id"] for row in state["profiles"]))
+            final_session = crm.login("sales01", "newpass123")
+            self.assertEqual(crm.get_user(final_session["access_token"])["username"], "sales01")
 
         self.assertTrue(calls)
         self.assertTrue(all(resource in {"profiles", "sessions", "tasks", "leads"}

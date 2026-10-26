@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import crm
-from lead_agent import export_xlsx, load_dotenv, run_ai_lead_agent
+from lead_agent import Lead, export_xlsx, load_dotenv, run_ai_lead_agent
 
 ROOT = Path(__file__).resolve().parent
 
@@ -150,10 +150,41 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/leads":
                 params = parse_qs(urlsplit(self.path).query)
-                self._json({"items": crm.list_leads(
+                try:
+                    page = int(params.get("page", ["1"])[0])
+                    page_size = int(params.get("page_size", ["20"])[0])
+                except ValueError as exc:
+                    raise crm.CRMError("分页参数必须是整数。") from exc
+                self._json(crm.list_leads_page(
+                    params.get("q", [""])[0], params.get("status", [""])[0],
+                    params.get("result", [""])[0], page, page_size,
+                ))
+                return
+            if method == "GET" and path == "/api/leads/export":
+                params = parse_qs(urlsplit(self.path).query)
+                rows = crm.list_all_leads(
                     params.get("q", [""])[0], params.get("status", [""])[0],
                     params.get("result", [""])[0],
-                )})
+                )
+                leads = [Lead(
+                    company=row.get("company_name", ""), website=row.get("website", ""),
+                    location="", industry=row.get("industry", ""),
+                    public_business_email=row.get("business_email", ""),
+                    public_business_phone=row.get("phone", ""), score=0,
+                    score_reason=row.get("reason", ""), evidence=row.get("summary", ""),
+                    source_url=row.get("source_url", ""), contact_source_url="",
+                    collected_at=row.get("collected_at", ""),
+                ) for row in rows]
+                output = export_xlsx(leads, "CRM线索", "")
+                data = output.read_bytes()
+                output.unlink(missing_ok=True)
+                filename = output.name
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename, safe='')}")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if method == "GET" and path == "/api/stats":
                 self._json(crm.dashboard_stats())
@@ -201,10 +232,6 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"item": crm.update_staff(
                             staff_id, active=active, password=body.get("password")
                         )})
-                        return
-                    if method == "DELETE":
-                        crm.delete_staff(staff_id)
-                        self._json({"ok": True})
                         return
                 parts = path.strip("/").split("/")
                 if len(parts) in {3, 4} and parts[1] == "tasks":

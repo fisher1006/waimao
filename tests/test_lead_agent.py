@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import re
 import threading
@@ -220,6 +221,9 @@ class LeadAgentTests(unittest.TestCase):
         self.assertEqual(config["api_key"], "test-key")
 
     def test_litellm_completion_requests_json_and_parses_result(self):
+        if importlib.util.find_spec("litellm") is None:
+            self.skipTest("未安装 litellm Python 依赖")
+
         response = type("Response", (), {
             "choices": [type("Choice", (), {
                 "message": type("Message", (), {"content": '{"queries":["照明 出口"]}'})(),

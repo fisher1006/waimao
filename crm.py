@@ -354,7 +354,7 @@ def _local_where(query: dict[str, str], resource: str) -> tuple[str, list[Any]]:
     values: list[Any] = []
     columns = _LOCAL_COLUMNS[resource]
     for key, value in query.items():
-        if key in {"select", "order", "limit", "on_conflict", "or"}:
+        if key in {"select", "order", "limit", "offset", "on_conflict", "or"}:
             continue
         if key not in columns:
             raise CRMError("本地数据库查询字段不支持。", 400)
@@ -402,8 +402,11 @@ def _local_db(method: str, resource: str, query: dict[str, str], body: Any, reso
                     raise CRMError("本地数据库排序无效。", 400)
                 sql += f' ORDER BY "{order_field}" {direction.upper()}'
             limit = int(query.get("limit", "500"))
-            sql += " LIMIT ?"
-            return [dict(row) for row in db.execute(sql, [*values, max(1, min(limit, 10000))]).fetchall()]
+            offset = int(query.get("offset", "0"))
+            sql += " LIMIT ? OFFSET ?"
+            return [dict(row) for row in db.execute(
+                sql, [*values, max(1, min(limit, 10000)), max(0, offset)]
+            ).fetchall()]
 
         rows = body if isinstance(body, list) else [body or {}]
         output = []
@@ -429,7 +432,7 @@ def _local_db(method: str, resource: str, query: dict[str, str], body: Any, reso
                     for key in names:
                         if key in {"id", "website_domain"}:
                             continue
-                        if key in {"business_email", "phone", "summary", "source_url", "industry", "collected_at", "task_id"}:
+                        if key in {"business_email", "phone", "summary", "source_url", "industry", "collected_at"}:
                             assignments.append(
                                 f'"{key}" = CASE WHEN excluded."{key}" <> \'\' THEN excluded."{key}" ELSE "leads"."{key}" END'
                             )
@@ -475,8 +478,8 @@ def _local_db(method: str, resource: str, query: dict[str, str], body: Any, reso
     raise CRMError("本地数据库操作不支持。", 400)
 
 
-def list_leads(search: str = "", status: str = "", result: str = "", limit: int = 300) -> list[dict[str, Any]]:
-    query = {"select": "*", "order": "collected_at.desc", "limit": str(max(1, min(limit, 500)))}
+def _lead_query(search: str = "", status: str = "", result: str = "") -> dict[str, str]:
+    query: dict[str, str] = {}
     if search:
         safe = search.replace("%", "").replace(",", " ")[:100]
         query["or"] = f"(company_name.ilike.*{safe}*,website_domain.ilike.*{safe}*,industry.ilike.*{safe}*)"
@@ -484,7 +487,71 @@ def list_leads(search: str = "", status: str = "", result: str = "", limit: int 
         query["status"] = f"eq.{status}"
     if result in {"有效", "无效"}:
         query["result"] = f"eq.{result}"
+    return query
+
+
+def list_leads(search: str = "", status: str = "", result: str = "", limit: int = 300) -> list[dict[str, Any]]:
+    query = {"select": "*", "order": "collected_at.desc", "limit": str(max(1, min(limit, 500)))}
+    query.update(_lead_query(search, status, result))
     return _db("GET", "leads", query=query) or []
+
+
+def list_leads_page(
+    search: str = "", status: str = "", result: str = "", page: int = 1, page_size: int = 20,
+) -> dict[str, Any]:
+    page = max(1, page)
+    page_size = max(1, min(page_size, 100))
+    filters = _lead_query(search, status, result)
+    if _database_mode() == "local":
+        where, values = _local_where(filters, "leads")
+        with _connect_local() as db:
+            total = int(db.execute(f'SELECT COUNT(*) FROM "leads"{where}', values).fetchone()[0])
+        query = {"select": "*", "order": "collected_at.desc", "limit": str(page_size),
+                 "offset": str((page - 1) * page_size), **filters}
+        items = _db("GET", "leads", query=query) or []
+    else:
+        items, total = _supabase_leads_page(filters, page, page_size)
+    return {
+        "items": items, "page": page, "page_size": page_size, "total": total,
+        "total_pages": (total + page_size - 1) // page_size,
+    }
+
+
+def _supabase_leads_page(filters: dict[str, str], page: int, page_size: int) -> tuple[list[dict[str, Any]], int]:
+    _, secret = _settings()
+    params = {"select": "*", "order": "collected_at.desc", "limit": str(page_size),
+              "offset": str((page - 1) * page_size), **filters}
+    encoded = urllib.parse.urlencode(params, safe="(),.*")
+    response = requests.get(
+        f"{os.getenv('SUPABASE_URL', '').rstrip('/')}/rest/v1/leads?{encoded}",
+        headers={"apikey": secret, "Authorization": f"Bearer {secret}",
+                 "Accept": "application/json", "Accept-Profile": "waimao",
+                 "Prefer": "count=exact"}, timeout=(5, 30),
+    )
+    if response.status_code >= 400:
+        raise CRMError("Supabase 请求失败。", response.status_code)
+    try:
+        items = response.json() if response.content else []
+    except ValueError as exc:
+        raise CRMError("Supabase 返回格式错误。", 502) from exc
+    content_range = response.headers.get("Content-Range", "")
+    match = re.search(r"/([0-9]+|\*)$", content_range)
+    total = int(match.group(1)) if match and match.group(1) != "*" else len(items)
+    return items, total
+
+
+def list_all_leads(search: str = "", status: str = "", result: str = "") -> list[dict[str, Any]]:
+    if _database_mode() == "local":
+        return list_leads(search, status, result, limit=10000)
+    return _supabase_leads_page(_lead_query(search, status, result), 1, 10000)[0]
+
+
+def count_task_leads(task_id: str) -> int:
+    if _database_mode() == "local":
+        with _connect_local() as db:
+            return int(db.execute('SELECT COUNT(*) FROM "leads" WHERE task_id=?', (task_id,)).fetchone()[0])
+    rows = _db("GET", "leads", query={"select": "id", "task_id": f"eq.{task_id}", "limit": "10000"}) or []
+    return len(rows)
 
 
 def create_lead(data: dict[str, Any], user_id: str) -> dict[str, Any]:
@@ -768,14 +835,6 @@ def update_staff(user_id: str, *, active: bool | None = None, password: str | No
             "password_changed": password is not None}
 
 
-def delete_staff(user_id: str) -> None:
-    _get_staff_profile(user_id)
-    _db("PATCH", "tasks", query={"created_by": f"eq.{user_id}"}, body={"created_by": None})
-    _db("PATCH", "leads", query={"updated_by": f"eq.{user_id}"}, body={"updated_by": None})
-    _delete_sessions_for_user(user_id)
-    _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
-
-
 def dashboard_stats() -> dict[str, Any]:
     leads = _db("GET", "leads", query={"select": "status,result,reason", "limit": "10000"}) or []
     count = lambda pred: sum(1 for row in leads if pred(row))
@@ -834,143 +893,154 @@ class TaskWorker:
         if not claimed:
             return
         run_started_at = datetime.now(timezone.utc).isoformat()
-        try:
-            _update_task_run(run_id, status="running", started_at=run_started_at, finished_at=None,
-                             error_message=None)
-        except Exception as exc:
-            error_message = str(exc)[:1000]
-            try:
-                self._finish(task_id, "failed", error_message=error_message)
-                _update_task_run(run_id, status="failed", finished_at=datetime.now(timezone.utc).isoformat(),
-                                 error_message=error_message)
-            except Exception as finalize_exc:
-                print(f"CRM task run {run_id} could not record startup failure: {str(finalize_exc)[:300]}")
-            raise
+        _update_task_run(run_id, status="running", started_at=run_started_at, finished_at=None,
+                         error_message=None)
         self._active_task = task_id
-        inserted_total = 0
-        counted_domains: set[str] = set()
-        result_note: str | None = None
+        run_task = {
+            **task, "run_id": run_id, "keyword": run["keyword"],
+            "target_count": int(run["target_count"]),
+        }
+        collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
+        retry_delay = max(0.01, float(os.getenv("CRM_TASK_RETRY_DELAY", str(self.poll_seconds))))
+        inserted_total = count_task_leads(task_id)
+        round_index = 0
         queries: list[str] = []
         model = ""
         stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0}
+        last_error = ""
         try:
-            run_task = {**task, "keyword": run["keyword"], "target_count": run["target_count"]}
-            collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
-            if collector_mode == "mock":
-                leads, model = self._mock_leads(run_task), "LOCAL_MOCK_FIXTURE"
-                stats = {"search_results": len(leads), "pages_fetched": len(leads), "qualified": len(leads)}
-            else:
-                leads, queries, model, stats = run_ai_lead_agent_detailed(
-                    run_task["keyword"], "", run_task["target_count"]
-                )
-            _update_task_run(run_id, search_queries=queries, model=model,
-                             search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                             qualified_count=stats["qualified"])
-            print(
-                f"CRM task run {run_id} started: task={task_id} keyword={run_task['keyword']!r} "
-                f"target={run_task['target_count']} model={model} queries={json.dumps(queries, ensure_ascii=False)}"
-            )
-            if not leads and collector_mode != "mock":
-                result_note = (
-                    f"未找到可入库线索：搜索结果 {stats['search_results']} 条，"
-                    f"成功读取网页 {stats['pages_fetched']} 个，符合行业及出口证据要求 {stats['qualified']} 条。"
-                )
-                if not stats["search_results"]:
-                    result_note += " 请检查搜索 API 返回及关键词。"
-                elif not stats["pages_fetched"]:
-                    result_note += " 搜索结果网页无法读取或被站点策略阻止，可尝试更具体关键词。"
-                else:
-                    result_note += " 可扩大关键词范围或调整为具体产品词后重试。"
-            for offset in range(0, len(leads), 20):
+            while not self.stop_event.is_set():
                 if self._cancelled(task_id):
+                    _update_task_run(run_id, status="cancelled", inserted_count=inserted_total,
+                                     finished_at=datetime.now(timezone.utc).isoformat(),
+                                     error_message="任务被手动取消。")
                     return
-                batch = leads[offset:offset + 20]
-                payload = []
-                for lead in batch:
-                    website = lead.website
-                    domain = normalized_domain(website)
-                    if not domain:
-                        continue
-                    payload.append({
-                        "task_id": task_id, "company_name": lead.company, "website": website,
-                        "website_domain": domain, "business_email": lead.public_business_email,
-                        "phone": lead.public_business_phone, "summary": lead.evidence or lead.score_reason,
-                        "source_url": lead.source_url, "industry": lead.industry,
-                        "collected_at": lead.collected_at,
-                    })
-                if payload:
-                    existing_by_domain: dict[str, dict[str, Any]] = {}
-                    for item in payload:
-                        domain = item["website_domain"]
-                        if domain in existing_by_domain:
-                            continue
-                        existing = _db("GET", "leads", query={
-                            "website_domain": f"eq.{domain}", "select": "id,website_domain,business_email,phone",
-                            "limit": "1",
-                        }) or []
-                        if existing:
-                            existing_by_domain[domain] = existing[0]
+                inserted_total = count_task_leads(task_id)
+                if inserted_total >= run_task["target_count"]:
+                    self._finish(task_id, "completed", error_message=None)
+                    _update_task_run(run_id, status="completed", inserted_count=inserted_total,
+                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
+                    return
 
-                    new_domains = {
-                        item["website_domain"]
-                        for item in payload
-                        if item["website_domain"] not in existing_by_domain
-                        and item["website_domain"] not in counted_domains
-                    }
-                    for item in payload:
-                        existing = existing_by_domain.get(item["website_domain"])
-                        if not existing:
+                round_index += 1
+                remaining = max(1, run_task["target_count"] - inserted_total)
+                round_task = {**run_task, "target_count": remaining}
+                try:
+                    if collector_mode == "mock":
+                        leads, round_model = self._mock_leads(round_task, round_index), "LOCAL_MOCK_FIXTURE"
+                        round_queries: list[str] = []
+                        round_stats = {"search_results": len(leads), "pages_fetched": len(leads),
+                                       "qualified": len(leads)}
+                    else:
+                        # 把轮次加入地区提示，让搜索服务获得新的查询上下文，避免每轮重复同一批结果。
+                        round_region = f"第{round_index}轮补充搜索"
+                        leads, round_queries, round_model, round_stats = run_ai_lead_agent_detailed(
+                            run_task["keyword"], round_region, remaining
+                        )
+                    model = round_model or model
+                    for query in round_queries:
+                        if query not in queries:
+                            queries.append(query)
+                    for key in stats:
+                        stats[key] += int(round_stats.get(key, 0))
+                    last_error = ""
+                    for offset in range(0, len(leads), 20):
+                        if self._cancelled(task_id):
+                            break
+                        payload = []
+                        for lead in leads[offset:offset + 20]:
+                            domain = normalized_domain(lead.website)
+                            if not domain:
+                                continue
+                            payload.append({
+                                "id": str(uuid.uuid4()), "task_id": task_id,
+                                "company_name": lead.company[:180], "website": lead.website[:500],
+                                "website_domain": domain, "business_email": lead.public_business_email[:254],
+                                "phone": lead.public_business_phone[:80],
+                                "summary": (lead.evidence or lead.score_reason)[:4000],
+                                "source_url": lead.source_url[:1000], "industry": lead.industry[:180],
+                                "collected_at": lead.collected_at,
+                            })
+                        if not payload:
                             continue
-                        # Upsert must not erase a contact already collected by an earlier run.
-                        item["id"] = existing["id"]
-                        if not item["business_email"]:
-                            item["business_email"] = existing.get("business_email", "")
-                        if not item["phone"]:
-                            item["phone"] = existing.get("phone", "")
-                    _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
-                        resolution="merge-duplicates")
-                    counted_domains.update(item["website_domain"] for item in payload)
-                    inserted_total += len(new_domains)
-                _update_task_run(run_id, inserted_count=inserted_total)
-                _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
-                    "progress_count": inserted_total,
-                })
-            completed = self._cancelled(task_id)
-            if not completed:
-                self._finish(task_id, "completed", error_message=result_note)
-                _update_task_run(run_id, status="completed", inserted_count=inserted_total,
-                                 finished_at=datetime.now(timezone.utc).isoformat(), error_message=result_note)
-            else:
-                _update_task_run(run_id, status="cancelled", inserted_count=inserted_total,
-                                 finished_at=datetime.now(timezone.utc).isoformat(),
-                                 error_message="任务被手动取消。")
-            print(
-                f"CRM task run {run_id} {'cancelled' if completed else 'completed'}: "
-                f"search_results={stats['search_results']} pages_fetched={stats['pages_fetched']} "
-                f"qualified={stats['qualified']} inserted={inserted_total} "
-                f"keyword={run_task['keyword']!r} queries={len(queries)} model={model}"
-            )
-        except Exception as exc:
-            error_message = str(exc)[:1000]
-            self._finish(task_id, "failed", error_message=error_message)
-            _update_task_run(run_id, status="failed", model=model,
-                             search_queries=queries, search_results=stats["search_results"],
-                             pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
-                             inserted_count=inserted_total, finished_at=datetime.now(timezone.utc).isoformat(),
-                             error_message=error_message)
-            print(f"CRM task run {run_id} failed: keyword={run['keyword']!r} error={error_message[:300]}")
+                        existing_by_domain: dict[str, dict[str, Any]] = {}
+                        for item in payload:
+                            if item["website_domain"] in existing_by_domain:
+                                continue
+                            existing = _db("GET", "leads", query={
+                                "website_domain": f"eq.{item['website_domain']}",
+                                "select": "id,website_domain,business_email,phone,task_id", "limit": "1",
+                            }) or []
+                            if existing:
+                                existing_by_domain[item["website_domain"]] = existing[0]
+                        new_domains = {
+                            item["website_domain"] for item in payload
+                            if item["website_domain"] not in existing_by_domain
+                        }
+                        for item in payload:
+                            existing = existing_by_domain.get(item["website_domain"])
+                            if existing:
+                                item["id"] = existing["id"]
+                                item.pop("task_id", None)
+                                if not item["business_email"]:
+                                    item["business_email"] = existing.get("business_email", "")
+                                if not item["phone"]:
+                                    item["phone"] = existing.get("phone", "")
+                        _db("POST", "leads", query={"on_conflict": "website_domain"}, body=payload,
+                            resolution="merge-duplicates")
+                        inserted_total = count_task_leads(task_id)
+                        _update_task_run(run_id, search_queries=queries, model=model,
+                                         search_results=stats["search_results"],
+                                         pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
+                                         inserted_count=inserted_total)
+                        _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
+                            "progress_count": inserted_total, "error_message": None,
+                        })
+                        if inserted_total >= run_task["target_count"]:
+                            break
+                    if not leads:
+                        last_error = (
+                            f"本轮未找到可入库线索：搜索结果 {round_stats['search_results']} 条，"
+                            f"成功读取网页 {round_stats['pages_fetched']} 个，符合条件 {round_stats['qualified']} 条。"
+                        )
+                except Exception as exc:
+                    last_error = f"第 {round_index} 轮采集失败：{str(exc)[:700]}"
+                    print(f"CRM task run {run_id} retrying: {last_error[:300]}")
+
+                inserted_total = count_task_leads(task_id)
+                if inserted_total >= run_task["target_count"]:
+                    self._finish(task_id, "completed", error_message=None)
+                    _update_task_run(run_id, status="completed", search_queries=queries, model=model,
+                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
+                                     qualified_count=stats["qualified"], inserted_count=inserted_total,
+                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
+                    print(f"CRM task run {run_id} completed: inserted={inserted_total} rounds={round_index}")
+                    return
+                if last_error:
+                    _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
+                        "progress_count": inserted_total, "error_message": last_error,
+                    })
+                    _update_task_run(run_id, search_queries=queries, model=model,
+                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
+                                     qualified_count=stats["qualified"], inserted_count=inserted_total,
+                                     error_message=last_error)
+                self.stop_event.wait(retry_delay)
         finally:
             self._active_task = None
 
     @staticmethod
-    def _mock_leads(task: dict[str, Any]) -> list[Any]:
+    def _mock_leads(task: dict[str, Any], round_index: int = 1) -> list[Any]:
         from lead_agent import Lead
 
-        slug = re.sub(r"[^a-z0-9]+", "-", task["id"].replace("-", "")[:12].lower()).strip("-")
+        run_suffix = str(task.get("run_id", "")).replace("-", "")[:12].lower()
+        slug = re.sub(
+            r"[^a-z0-9]+", "-", f"{task['id']}{run_suffix}".replace("-", "")[:24].lower()
+        ).strip("-")
         industry = task["keyword"]
         now = datetime.now(timezone.utc).isoformat()
         leads = []
-        for index in range(1, int(task["target_count"]) + 1):
+        start = (round_index - 1) * int(task["target_count"]) + 1
+        for index in range(start, start + int(task["target_count"])):
             host = f"{slug}-{index}.example"
             leads.append(Lead(
                 company=f"本地模拟企业 {index:02d}", website=f"https://{host}",

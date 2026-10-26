@@ -44,6 +44,11 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
+        node_bin = os.getenv("NODE_BIN", "node")
+        node_modules = os.getenv("NODE_MODULES", "")
+        if not os.path.isfile(node_bin) or not os.path.isdir(os.path.join(node_modules, "@oai", "artifact-tool")):
+            self.skipTest("未配置可用的 Node.js 与 @oai/artifact-tool 集成运行时")
+
         login = self.client.post(self.base_url + "/api/auth/login", json={
             "username": "admin", "password": "TestPassword123!",
         }, timeout=5)
@@ -73,6 +78,16 @@ class LocalCrmFlowTests(unittest.TestCase):
         leads = leads_response.json()["items"]
         self.assertEqual(len(leads), 3)
         self.assertTrue(all(lead["website"].endswith(".example") for lead in leads))
+
+        page = self.client.get(self.base_url + "/api/leads?page=2&page_size=2", timeout=5)
+        self.assertEqual(page.status_code, 200, page.text)
+        page_data = page.json()
+        self.assertEqual((page_data["page"], page_data["page_size"], page_data["total"], page_data["total_pages"]), (2, 2, 3, 2))
+        self.assertEqual(len(page_data["items"]), 1)
+        exported = self.client.get(self.base_url + "/api/leads/export?q=照明", timeout=30)
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertIn("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", exported.headers["Content-Type"])
+        self.assertTrue(exported.content.startswith(b"PK"))
 
         employee = self.client.post(self.base_url + "/api/staff", json={
             "username": "sales01", "password": "123456",
@@ -130,10 +145,10 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(new_staff_login.status_code, 200, new_staff_login.text)
 
         deleted = self.client.delete(self.base_url + f"/api/staff/{staff_id}", timeout=5)
-        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.status_code, 404, deleted.text)
         self.assertEqual(staff_client.post(self.base_url + "/api/auth/login", json={
             "username": "sales01", "password": "newpass123",
-        }, timeout=5).status_code, 401)
+        }, timeout=5).status_code, 200)
 
         too_short = self.client.post(self.base_url + "/api/staff", json={
             "username": "short-password", "password": "12345",
@@ -169,11 +184,20 @@ class LocalCrmFlowTests(unittest.TestCase):
             while time.monotonic() < deadline:
                 response = self.client.get(self.base_url + "/api/tasks", timeout=5)
                 task = next(item for item in response.json()["items"] if item["id"] == task_id)
-                if task["status"] in {"completed", "failed", "cancelled"}:
+                if task["status"] == "running" and task["progress_count"] == 1:
                     break
                 time.sleep(0.03)
-        self.assertEqual(task["status"], "completed", task)
+            self.assertEqual(task["status"], "running", task)
         self.assertEqual(task["progress_count"], 1)
+        cancelled = self.client.post(self.base_url + f"/api/tasks/{task_id}/cancel", json={}, timeout=5)
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            task = next(item for item in self.client.get(self.base_url + "/api/tasks", timeout=5).json()["items"] if item["id"] == task_id)
+            if task["status"] == "cancelled":
+                break
+            time.sleep(0.03)
+        self.assertEqual(task["status"], "cancelled", task)
         leads = self.client.get(self.base_url + "/api/leads", timeout=5).json()["items"]
         self.assertEqual(sum(item["website_domain"] == "same.example" for item in leads), 1)
 
@@ -206,14 +230,14 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(first["progress_count"], 2)
 
         edited = self.client.patch(self.base_url + f"/api/tasks/{task_id}", json={
-            "keyword": "泛行业关键词 B",
+            "keyword": "泛行业关键词 B", "target_count": 4,
         }, timeout=5)
         self.assertEqual(edited.status_code, 200, edited.text)
         self.assertEqual(self.client.post(
             self.base_url + f"/api/tasks/{task_id}/start", json={}, timeout=5
         ).status_code, 202)
         second = wait_for_terminal()
-        self.assertEqual(second["progress_count"], 0)
+        self.assertEqual(second["progress_count"], 4)
 
         runs = self.client.get(self.base_url + f"/api/tasks/{task_id}/runs", timeout=5)
         self.assertEqual(runs.status_code, 200, runs.text)
@@ -224,7 +248,7 @@ class LocalCrmFlowTests(unittest.TestCase):
         })
         self.assertTrue(all(record["status"] == "completed" for record in records))
         inserted_by_keyword = {record["keyword"]: record["inserted_count"] for record in records}
-        self.assertEqual(inserted_by_keyword, {"泛行业关键词 A": 2, "泛行业关键词 B": 0})
+        self.assertEqual(inserted_by_keyword, {"泛行业关键词 A": 2, "泛行业关键词 B": 4})
 
 
 if __name__ == "__main__":
