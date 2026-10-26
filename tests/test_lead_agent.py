@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import requests
 
-from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _qualify_leads, _score, export_xlsx, load_dotenv, normalize_url
+from lead_agent import Lead, PageParser, _call_model_json, _extract_contacts, _plan_search_queries, _qualify_leads, _score, export_xlsx, load_dotenv, normalize_url
 
 
 class LeadAgentTests(unittest.TestCase):
@@ -46,6 +46,21 @@ class LeadAgentTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].score, 88)
         self.assertEqual(results[0].evidence, "exporting to Europe")
+
+    def test_search_planner_receives_specific_business_query_constraints(self):
+        with patch("lead_agent._call_model_json", return_value={"queries": [
+            "汽配 制造商 出口 官网",
+            "汽配 外销 海外市场 联系我们",
+            "auto parts manufacturer supplier export official website contact",
+        ]}) as call_model:
+            queries = _plan_search_queries("汽配", "广东")
+
+        self.assertEqual(len(queries), 3)
+        prompt, payload = call_model.call_args.args
+        self.assertIn("制造商、工厂、供应商或品牌官网", prompt)
+        self.assertIn("不要只生成‘外贸进出口’", prompt)
+        self.assertEqual(payload["target_region"], "广东")
+        self.assertEqual(payload["query_examples"][0], "汽配 制造商 出口 官网")
 
     def test_reads_openai_sdk_configuration(self):
         with patch.dict("os.environ", {

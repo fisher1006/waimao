@@ -17,7 +17,7 @@ from typing import Any
 
 import requests
 
-from lead_agent import run_ai_lead_agent
+from lead_agent import run_ai_lead_agent_detailed
 
 
 class CRMError(Exception):
@@ -681,12 +681,25 @@ class TaskWorker:
             return
         self._active_task = task_id
         inserted_total = 0
+        result_note: str | None = None
         try:
             collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
             if collector_mode == "mock":
                 leads, model = self._mock_leads(task), "LOCAL_MOCK_FIXTURE"
+                stats = {"search_results": len(leads), "pages_fetched": len(leads), "qualified": len(leads)}
             else:
-                leads, _, model = run_ai_lead_agent(task["keyword"], "", task["target_count"])
+                leads, queries, model, stats = run_ai_lead_agent_detailed(task["keyword"], "", task["target_count"])
+                if not leads:
+                    result_note = (
+                        f"未找到可入库线索：搜索结果 {stats['search_results']} 条，"
+                        f"成功读取网页 {stats['pages_fetched']} 个，符合行业及出口证据要求 {stats['qualified']} 条。"
+                    )
+                    if not stats["search_results"]:
+                        result_note += " 请检查搜索 API 返回及关键词。"
+                    elif not stats["pages_fetched"]:
+                        result_note += " 搜索结果网页无法读取或被站点策略阻止，可尝试更具体关键词。"
+                    else:
+                        result_note += " 可扩大关键词范围或调整为具体产品词后重试。"
             for offset in range(0, len(leads), 20):
                 if self._cancelled(task_id):
                     return
@@ -713,8 +726,12 @@ class TaskWorker:
                 })
             completed = self._cancelled(task_id)
             if not completed:
-                self._finish(task_id, "completed", error_message=None)
-            print(f"CRM task {task_id} {'cancelled' if completed else 'completed'} via {model}: {len(leads)} candidate(s)")
+                self._finish(task_id, "completed", error_message=result_note)
+            print(
+                f"CRM task {task_id} {'cancelled' if completed else 'completed'} via {model}: "
+                f"search_results={stats['search_results']} pages_fetched={stats['pages_fetched']} "
+                f"qualified={stats['qualified']} inserted={inserted_total} queries={len(queries) if collector_mode != 'mock' else 0}"
+            )
         except Exception as exc:
             self._finish(task_id, "failed", error_message=str(exc)[:1000])
         finally:

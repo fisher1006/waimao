@@ -216,8 +216,25 @@ def _call_model_json(system_prompt: str, user_payload: dict[str, Any]) -> dict[s
 
 def _plan_search_queries(topic: str, region: str) -> list[str]:
     plan = _call_model_json(
-        "你是国际物流与报关公司的公开网页线索搜索助手。只生成简短搜索查询，不声称搜索到任何公司。优先寻找有生产/出口/跨境贸易迹象的企业官网。返回 lowercase json 对象：{\"queries\":[字符串]}，最多3条。",
-        {"industry_or_product": topic, "target_region": region, "search_language": "Chinese and English"},
+        "你是国际物流与报关公司的公开网页线索搜索助手。你的任务是为网页搜索 API 生成查询词，不是直接回答客户名单。"
+        "把用户关键词当作产品或行业线索：优先落到具体的制造商、工厂、供应商或品牌官网，"
+        "并要求查询中同时出现产品/行业、企业身份、出口或海外业务、官网/联系页这几类信号。"
+        "最多生成3条互补查询：第1条中文产品+制造商/工厂+出口+官网，"
+        "第2条中文产品+外销/海外市场+联系我们，"
+        "第3条英文产品+manufacturer/supplier+export/international+official website/contact。"
+        "如果目标地区为空，不要编造地区；如果目标地区不为空，只在其中1到2条加入地区。"
+        "不要只生成‘外贸进出口’、‘国际贸易公司’等过宽词，也不要把搜索目录、B2B平台、社交平台作为目标。"
+        "只返回 lowercase json 对象：{\"queries\":[字符串]}，最多3条。",
+        {
+            "industry_or_product": topic,
+            "target_region": region,
+            "search_language": "Chinese and English",
+            "query_examples": [
+                f"{topic} 制造商 出口 官网",
+                f"{topic} 外销 海外市场 联系我们",
+                f"{topic} manufacturer supplier export official website contact",
+            ],
+        },
     )
     queries = plan.get("queries", [])
     if not isinstance(queries, list):
@@ -288,31 +305,48 @@ def _qualify_leads(leads: list[Lead], topic: str, region: str) -> list[Lead]:
     return sorted(qualified, key=lambda item: item.score, reverse=True)
 
 
-def run_ai_lead_agent(topic: str, region: str, max_results: int = 10, seed_urls: list[str] | None = None) -> tuple[list[Lead], list[str], str]:
+def run_ai_lead_agent_detailed(
+    topic: str,
+    region: str,
+    max_results: int = 10,
+    seed_urls: list[str] | None = None,
+) -> tuple[list[Lead], list[str], str, dict[str, int]]:
     config = _model_config()
     queries = [] if seed_urls else _plan_search_queries(topic, region)
+    stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0}
     if seed_urls:
         results = [{"url": url.strip(), "title": "", "description": ""} for url in seed_urls if url.strip()][:10]
     else:
         found: list[dict[str, str]] = []
         seen_urls: set[str] = set()
-        per_query = max(1, min(5, (max_results + len(queries) - 1) // len(queries)))
+        # Search broadly because many results will be directories, blocked pages,
+        # duplicates, or sites without verifiable export evidence.
+        search_budget = min(30, max(max_results * 6, 10))
+        per_query = min(10, max(1, (search_budget + len(queries) - 1) // len(queries)))
         for query in queries:
             for result in search_web(query, per_query):
                 url = normalize_url(result.get("url", ""))
                 if url and url not in seen_urls:
                     seen_urls.add(url)
                     found.append(result)
-                if len(found) >= max_results:
+                if len(found) >= search_budget:
                     break
-            if len(found) >= max_results:
+            if len(found) >= search_budget:
                 break
         results = found
+    stats["search_results"] = len(results)
 
     seed_urls_found = [result["url"] for result in results if result.get("url")]
-    candidates = collect_leads(topic, region, max_results, seed_urls_found, minimum_score=0)
-    leads = _qualify_leads(candidates, topic, region) if candidates else []
-    return leads, queries, config["model"]
+    candidates = collect_leads(topic, region, len(seed_urls_found), seed_urls_found, minimum_score=0)
+    stats["pages_fetched"] = len(candidates)
+    leads = _qualify_leads(candidates, topic, region)[:max_results] if candidates else []
+    stats["qualified"] = len(leads)
+    return leads, queries, config["model"], stats
+
+
+def run_ai_lead_agent(topic: str, region: str, max_results: int = 10, seed_urls: list[str] | None = None) -> tuple[list[Lead], list[str], str]:
+    leads, queries, model, _ = run_ai_lead_agent_detailed(topic, region, max_results, seed_urls)
+    return leads, queries, model
 
 
 def _fetch_page(url: str, timeout: int = 15) -> tuple[str, PageParser, str] | None:
