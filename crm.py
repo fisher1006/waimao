@@ -843,10 +843,10 @@ def delete_staff(user_id: str) -> None:
     _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
 
 
-def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> None:
+def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> int:
     """保存采集结果，避免把新旧线索混在同一个 JSON 批次中。"""
     if not payload:
-        return
+        return 0
 
     # 同一轮可能返回同域名结果，保留最后一条，避免批量 upsert 的冲突行为不一致。
     by_domain = {item["website_domain"]: item for item in payload}
@@ -875,9 +875,11 @@ def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> None:
             update["phone"] = existing.get("phone", "")
         _db("PATCH", "leads", query={"id": f"eq.{existing['id']}"}, body=update)
 
-    if new_payload:
-        _db("POST", "leads", query={"on_conflict": "website_domain"}, body=new_payload,
-            resolution="merge-duplicates")
+    if not new_payload:
+        return 0
+    inserted = _db("POST", "leads", query={"on_conflict": "website_domain"}, body=new_payload,
+                   resolution="ignore-duplicates") or []
+    return len(inserted)
 
 
 def dashboard_stats() -> dict[str, Any]:
@@ -947,7 +949,7 @@ class TaskWorker:
         }
         collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
         retry_delay = max(0.01, float(os.getenv("CRM_TASK_RETRY_DELAY", str(self.poll_seconds))))
-        inserted_total = count_task_leads(task_id)
+        inserted_total = 0
         round_index = 0
         queries: list[str] = []
         model = ""
@@ -962,7 +964,6 @@ class TaskWorker:
                         "error_message": "任务被手动取消。",
                     })
                     return
-                inserted_total = count_task_leads(task_id)
                 if inserted_total >= run_task["target_count"]:
                     self._finish(task_id, "completed", error_message=None)
                     _update_task_run(run_id, status="completed", inserted_count=inserted_total,
@@ -993,6 +994,10 @@ class TaskWorker:
                     for key in stats:
                         stats[key] += int(round_stats.get(key, 0))
                     last_error = ""
+                    _update_task_run(run_id, search_queries=queries, model=model,
+                                     search_results=stats["search_results"],
+                                     pages_fetched=stats["pages_fetched"],
+                                     qualified_count=stats["qualified"], inserted_count=inserted_total)
                     for offset in range(0, len(leads), 20):
                         if self._cancelled(task_id, run_id):
                             return
@@ -1012,8 +1017,7 @@ class TaskWorker:
                             })
                         if not payload:
                             continue
-                        _save_task_leads(task_id, payload)
-                        inserted_total = count_task_leads(task_id)
+                        inserted_total += _save_task_leads(task_id, payload)
                         _update_task_run(run_id, search_queries=queries, model=model,
                                          search_results=stats["search_results"],
                                          pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
@@ -1051,9 +1055,8 @@ class TaskWorker:
                         return
                     print(f"CRM task run {run_id} retrying: {last_error[:300]}")
 
-                inserted_total = count_task_leads(task_id)
                 if inserted_total >= run_task["target_count"]:
-                    self._finish(task_id, "completed", error_message=None)
+                    self._finish(task_id, "completed", progress_count=inserted_total, error_message=None)
                     _update_task_run(run_id, status="completed", search_queries=queries, model=model,
                                      search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
                                      qualified_count=stats["qualified"], inserted_count=inserted_total,
