@@ -129,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == "POST" and path == "/api/auth/login":
                 body = self._read_json()
-                session = crm.login(str(body.get("email", "")), str(body.get("password", "")))
+                session = crm.login(str(body.get("username", "")), str(body.get("password", "")))
                 user = crm.get_user(session["access_token"])
                 self._json({"user": self._public_user(user)}, cookies=self._session_cookies(session))
                 return
@@ -187,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if method == "POST" and path == "/api/staff":
                     body = self._read_json()
-                    self._json({"item": crm.create_staff(str(body.get("email", "")), str(body.get("password", "")))}, 201)
+                    self._json({"item": crm.create_staff(str(body.get("username", "")), str(body.get("password", "")))}, 201)
                     return
                 parts = path.strip("/").split("/")
                 if len(parts) in {3, 4} and parts[1] == "tasks":
@@ -233,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _public_user(user: dict) -> dict:
-        return {"id": user.get("id"), "email": user.get("email"), "role": user.get("crm_role")}
+        return {"id": user.get("id"), "username": user.get("username"), "role": user.get("crm_role")}
 
     @staticmethod
     def _session_cookies(session: dict) -> list[str]:
@@ -294,7 +294,7 @@ def main() -> None:
     collector = os.getenv("LOCAL_AGENT_MODE", "mock" if mode == "local" else "live").strip().lower()
     print(f"外贸线索 CRM 已启动: http://{host}:{port}（数据库：{mode}，采集器：{collector}）")
     if mode == "local":
-        print("本地管理员：admin@example.com / ChangeMe123!；本地模拟数据仅用于流程验证，非真实企业线索。")
+        print("本地管理员账号：admin@example.com / ChangeMe123!；本地模拟数据仅用于流程验证，非真实企业线索。")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

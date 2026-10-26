@@ -45,7 +45,7 @@ class LocalCrmFlowTests(unittest.TestCase):
 
     def test_admin_runs_task_employee_updates_lead_and_session_is_revoked(self):
         login = self.client.post(self.base_url + "/api/auth/login", json={
-            "email": "admin@test.local", "password": "TestPassword123!",
+            "username": "admin@test.local", "password": "TestPassword123!",
         }, timeout=5)
         self.assertEqual(login.status_code, 200, login.text)
         self.assertEqual(login.json()["user"]["role"], "admin")
@@ -75,15 +75,15 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertTrue(all(lead["website"].endswith(".example") for lead in leads))
 
         employee = self.client.post(self.base_url + "/api/staff", json={
-            "email": "staff@test.local", "password": "StaffPassword123!",
+            "username": "sales01", "password": "123456",
         }, timeout=5)
         self.assertEqual(employee.status_code, 201, employee.text)
         staff_list = self.client.get(self.base_url + "/api/staff", timeout=5)
         self.assertEqual(staff_list.status_code, 200, staff_list.text)
-        self.assertEqual([item["email"] for item in staff_list.json()["items"]], ["staff@test.local"])
+        self.assertEqual([item["username"] for item in staff_list.json()["items"]], ["sales01"])
         staff_client = requests.Session()
         staff_login = staff_client.post(self.base_url + "/api/auth/login", json={
-            "email": "staff@test.local", "password": "StaffPassword123!",
+            "username": "sales01", "password": "123456",
         }, timeout=5)
         self.assertEqual(staff_login.status_code, 200, staff_login.text)
         self.assertEqual(staff_client.get(self.base_url + "/api/tasks", timeout=5).status_code, 403)
@@ -98,12 +98,17 @@ class LocalCrmFlowTests(unittest.TestCase):
         stats = staff_client.get(self.base_url + "/api/stats", timeout=5).json()
         self.assertEqual((stats["total"], stats["contacted"], stats["invalid"]), (3, 1, 1))
 
+        too_short = self.client.post(self.base_url + "/api/staff", json={
+            "username": "short-password", "password": "12345",
+        }, timeout=5)
+        self.assertEqual(too_short.status_code, 400, too_short.text)
+
         self.assertEqual(self.client.post(self.base_url + "/api/auth/logout", json={}, timeout=5).status_code, 200)
         self.assertEqual(self.client.get(self.base_url + "/api/tasks", timeout=5).status_code, 401)
 
     def test_task_progress_counts_only_newly_inserted_domains(self):
         login = self.client.post(self.base_url + "/api/auth/login", json={
-            "email": "admin@test.local", "password": "TestPassword123!",
+            "username": "admin@test.local", "password": "TestPassword123!",
         }, timeout=5)
         self.assertEqual(login.status_code, 200, login.text)
         shared_domain_leads = [

@@ -4,6 +4,7 @@ grant usage on schema waimao to authenticated, service_role;
 
 create table if not exists waimao.profiles (
   user_id uuid primary key references auth.users(id) on delete cascade,
+  username text not null unique,
   email text not null,
   role text not null check (role in ('admin', 'employee')),
   created_at timestamptz not null default now(),
@@ -91,6 +92,6 @@ create policy "staff manage leads" on waimao.leads
 -- update auth.users
 -- set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb
 -- where lower(email) = lower('admin@example.com');
--- insert into waimao.profiles (user_id, email, role)
--- select id, email, 'admin' from auth.users where lower(email) = lower('admin@example.com')
--- on conflict (user_id) do update set email = excluded.email, role = excluded.role;
+-- insert into waimao.profiles (user_id, username, email, role)
+-- select id, email, email, 'admin' from auth.users where lower(email) = lower('admin@example.com')
+-- on conflict (user_id) do update set username = excluded.username, email = excluded.email, role = excluded.role;

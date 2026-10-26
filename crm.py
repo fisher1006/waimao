@@ -50,12 +50,22 @@ def _connect_local() -> sqlite3.Connection:
     return connection
 
 
+def _normalize_username(username: str) -> str:
+    return username.strip().lower()
+
+
+def _auth_email_for_username(username: str) -> str:
+    """为 Supabase Auth 生成内部邮箱，业务层不向用户暴露该值。"""
+    digest = hashlib.sha256(username.encode("utf-8")).hexdigest()[:32]
+    return f"u-{digest}@waimao.local"
+
+
 def init_local_database() -> None:
     with _connect_local() as db:
         db.executescript("""
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS profiles (
-              user_id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, role TEXT NOT NULL
+              user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE, role TEXT NOT NULL
                 CHECK(role IN ('admin','employee')), password_hash TEXT NOT NULL,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -88,16 +98,22 @@ def init_local_database() -> None:
             CREATE INDEX IF NOT EXISTS leads_status_result_idx ON leads(status, result);
             CREATE INDEX IF NOT EXISTS leads_task_idx ON leads(task_id);
         """)
+        profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
+        if "username" not in profile_columns:
+            db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")
+            db.execute("UPDATE profiles SET username=email WHERE username IS NULL OR username=''" )
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS profiles_username_unique_idx ON profiles(username)")
         email = os.getenv("LOCAL_ADMIN_EMAIL", "admin@example.com").strip().lower()
+        username = _normalize_username(os.getenv("LOCAL_ADMIN_USERNAME", email))
         password = os.getenv("LOCAL_ADMIN_PASSWORD", "ChangeMe123!")
-        if not email or len(password) < 10:
-            raise CRMError("本地管理员邮箱不能为空，密码至少 10 位。", 500)
-        existing = db.execute("SELECT user_id FROM profiles WHERE lower(email)=?", (email,)).fetchone()
+        if not username or not email or len(password) < 6:
+            raise CRMError("本地管理员账号和邮箱不能为空，密码至少 6 位。", 500)
+        existing = db.execute("SELECT user_id FROM profiles WHERE lower(username)=?", (username,)).fetchone()
         if not existing:
             user_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
-            db.execute("INSERT INTO profiles(user_id,email,role,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                       (user_id, email, "admin", _password_hash(password), now, now))
+            db.execute("INSERT INTO profiles(user_id,username,email,role,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                       (user_id, username, email, "admin", _password_hash(password), now, now))
 
 
 def _password_hash(password: str, salt: bytes | None = None) -> str:
@@ -172,24 +188,30 @@ def _request(method: str, path: str, *, key: str, token: str = "", schema: str =
         raise CRMError("Supabase 返回格式错误。", 502) from exc
 
 
-def login(email: str, password: str) -> dict[str, Any]:
+def login(username: str, password: str) -> dict[str, Any]:
+    username = _normalize_username(username)
     if _database_mode() == "local":
         with _connect_local() as db:
-            user = db.execute("SELECT * FROM profiles WHERE lower(email)=?", (email.strip().lower(),)).fetchone()
+            user = db.execute("SELECT * FROM profiles WHERE lower(username)=?", (username,)).fetchone()
         if not user or not _password_matches(password, user["password_hash"]):
-            raise CRMError("邮箱或密码错误。", 401)
+            raise CRMError("账号或密码错误。", 401)
         return _local_create_session(user["user_id"])
     url, anon, _ = _settings()
+    profiles = _db("GET", "profiles", query={
+        "select": "user_id,email,username,role", "username": f"eq.{username}", "limit": "1",
+    }) or []
+    if not profiles:
+        raise CRMError("账号或密码错误。", 401)
     try:
         response = requests.post(
             f"{url}/auth/v1/token?grant_type=password",
             headers={"apikey": anon, "Content-Type": "application/json"},
-            json={"email": email, "password": password}, timeout=(5, 20),
+            json={"email": profiles[0]["email"], "password": password}, timeout=(5, 20),
         )
     except requests.RequestException as exc:
         raise CRMError("无法连接 Supabase Auth。", 502) from exc
     if response.status_code >= 400:
-        raise CRMError("邮箱或密码错误，或账号尚未启用。", 401)
+        raise CRMError("账号或密码错误，或账号尚未启用。", 401)
     return response.json()
 
 
@@ -217,7 +239,7 @@ def get_user(access_token: str) -> dict[str, Any]:
     if _database_mode() == "local":
         with _connect_local() as db:
             row = db.execute("""
-              SELECT p.user_id AS id,p.email,p.role AS crm_role,s.expires_at
+              SELECT p.user_id AS id,p.username,p.email,p.role AS crm_role,s.expires_at
               FROM sessions s JOIN profiles p ON p.user_id=s.user_id
               WHERE s.access_token=?
             """, (access_token,)).fetchone()
@@ -235,9 +257,14 @@ def get_user(access_token: str) -> dict[str, Any]:
             raise CRMError("登录已过期，请重新登录。", 401) from exc
         raise
     app_metadata = user.get("app_metadata") or {}
-    role = app_metadata.get("role")
+    profiles = _db("GET", "profiles", query={
+        "select": "username,email,role", "user_id": f"eq.{user['id']}", "limit": "1",
+    }) or []
+    profile = profiles[0] if profiles else {}
+    role = app_metadata.get("role") or profile.get("role")
     if role not in {"admin", "employee"}:
         raise CRMError("账号尚未分配 CRM 角色，请联系管理员。", 403)
+    user["username"] = profile.get("username") or user.get("email", "")
     user["crm_role"] = role
     return user
 
@@ -261,7 +288,7 @@ def _db(method: str, resource: str, *, query: dict[str, str] | None = None, body
 
 
 _LOCAL_COLUMNS = {
-    "profiles": {"user_id", "email", "role", "password_hash", "created_at", "updated_at"},
+    "profiles": {"user_id", "username", "email", "role", "password_hash", "created_at", "updated_at"},
     "tasks": {"id", "name", "keyword", "target_count", "status", "progress_count",
               "error_message", "created_by", "started_at", "finished_at", "created_at", "updated_at"},
     "leads": {"id", "task_id", "company_name", "website", "website_domain", "business_email", "phone",
@@ -467,10 +494,10 @@ def list_tasks() -> list[dict[str, Any]]:
 
 def list_staff() -> list[dict[str, Any]]:
     rows = _db("GET", "profiles", query={
-        "select": "user_id,email,role,created_at", "role": "eq.employee",
+        "select": "user_id,username,role,created_at", "role": "eq.employee",
         "order": "created_at.desc", "limit": "500",
     }) or []
-    return [{"id": row["user_id"], "email": row["email"], "role": row["role"],
+    return [{"id": row["user_id"], "username": row["username"], "role": row["role"],
              "created_at": row.get("created_at")} for row in rows]
 
 
@@ -545,27 +572,28 @@ def cancel_task(task_id: str) -> dict[str, Any]:
     return rows[0]
 
 
-def create_staff(email: str, password: str) -> dict[str, Any]:
-    email, password = email.strip().lower(), password.strip()
-    if "@" not in email or len(password) < 10:
-        raise CRMError("请提供有效邮箱和至少 10 位初始密码。")
+def create_staff(username: str, password: str) -> dict[str, Any]:
+    username, password = _normalize_username(username), password.strip()
+    if not username or any(char.isspace() for char in username) or len(password) < 6:
+        raise CRMError("请提供有效账号和至少 6 位初始密码。")
+    email = _auth_email_for_username(username)
     if _database_mode() == "local":
         user_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         try:
             with _connect_local() as db:
-                db.execute("INSERT INTO profiles(user_id,email,role,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                           (user_id, email, "employee", _password_hash(password), now, now))
+                db.execute("INSERT INTO profiles(user_id,username,email,role,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                           (user_id, username, email, "employee", _password_hash(password), now, now))
         except sqlite3.IntegrityError as exc:
-            raise CRMError("该邮箱已存在。", 409) from exc
-        return {"id": user_id, "email": email, "role": "employee"}
+            raise CRMError("该账号已存在。", 409) from exc
+        return {"id": user_id, "username": username, "role": "employee"}
     _, _, service = _settings()
     user = _request("POST", "/auth/v1/admin/users", key=service, token=service, json={
         "email": email, "password": password, "email_confirm": True,
         "app_metadata": {"role": "employee"},
     })
-    _db("POST", "profiles", body={"user_id": user["id"], "email": email, "role": "employee"})
-    return {"id": user["id"], "email": email, "role": "employee"}
+    _db("POST", "profiles", body={"user_id": user["id"], "username": username, "email": email, "role": "employee"})
+    return {"id": user["id"], "username": username, "role": "employee"}
 
 
 def dashboard_stats() -> dict[str, Any]:

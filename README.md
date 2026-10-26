@@ -9,7 +9,7 @@
 1. 安装 Python 依赖：`python3 -m pip install -r requirements.txt`
 2. 复制 `.env.example` 为 `.env`。本地 CRM 默认用 SQLite (`./data/waimao.sqlite3`)；首次运行会创建本地管理员。
 3. 本地端到端流程验证默认用 `LOCAL_AGENT_MODE=mock`，无需搜索 Key 或 AI Key。mock 生成的 `.example` 线索是测试数据，不是公网公司。
-4. 启动：`PORT=8767 python3 app.py`，浏览器打开 `http://127.0.0.1:8767`。默认本地管理员为 `admin@example.com` / `ChangeMe123!`，首次登录前请在 `.env` 更换密码。
+4. 启动：`PORT=8767 python3 app.py`，浏览器打开 `http://127.0.0.1:8767`。默认本地管理员账号为 `admin@example.com` / `ChangeMe123!`，首次登录前请在 `.env` 更换密码。员工账号不要求邮箱格式，密码至少 6 位。
 5. 真正使用公开网页 AI 采集时，设置 `LOCAL_AGENT_MODE=live`、`BRAVE_SEARCH_API_KEY`、`OPENAI_API_KEY` 和 `OPENAI_MODEL`。AI 调用由 GitHub 上的 LiteLLM Python SDK 统一封装；如使用 OpenAI-compatible 代理，可额外设置 `OPENAI_BASE_URL`，例如 `https://your-proxy.example.com/v1`。
 6. 如需导出 Excel，再配置 `NODE_BIN` 和 `NODE_MODULES`，分别指向本机 Node 可执行文件和包含 `@oai/artifact-tool` 的依赖目录。
 

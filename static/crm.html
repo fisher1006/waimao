@@ -21,7 +21,7 @@
 <body>
   <section id="loginView" class="login hidden">
     <form id="loginForm" class="login-panel"><div class="brand"><span class="brand-mark">贸</span>外贸线索 CRM</div><h1 style="margin-top:22px">登录</h1><p>使用管理员分配的工作账号</p>
-      <div class="field"><label for="loginEmail">邮箱</label><input id="loginEmail" type="email" autocomplete="username" required></div>
+      <div class="field"><label for="loginUsername">账号</label><input id="loginUsername" autocomplete="username" required></div>
       <div class="field"><label for="loginPassword">密码</label><input id="loginPassword" type="password" autocomplete="current-password" required></div>
       <button class="primary" type="submit">登录</button><div id="loginError" class="error"></div>
     </form>
@@ -44,8 +44,8 @@
   <dialog id="leadDialog"><form id="leadForm"><div class="dialog-head"><h2 id="leadDialogTitle">新增线索</h2><button class="icon-btn" type="button" data-close="leadDialog" aria-label="关闭">×</button></div><div class="dialog-body"><input type="hidden" name="id"><div class="grid2">
     <div class="field"><label>企业名 *</label><input name="company_name" required maxlength="180"></div><div class="field"><label>行业</label><input name="industry" maxlength="180"></div><div class="field span2"><label>官网 *</label><input name="website" type="url" required placeholder="https://example.com"></div><div class="field"><label>业务邮箱</label><input name="business_email" type="email"></div><div class="field"><label>电话</label><input name="phone"></div><div class="field span2"><label>摘要</label><textarea name="summary" rows="3"></textarea></div><div class="field span2"><label>来源</label><input name="source_url" type="url"></div><div class="field"><label>联系状态</label><select name="status"><option>待联系</option><option>已联系</option></select></div><div class="field"><label>结果</label><select name="result"><option value="">未判定</option><option>有效</option><option>无效</option></select></div><div class="field span2"><label>原因（无效时必填）</label><select name="reason"><option value="">未选择</option><option>空号</option><option>无人接听</option><option>号码错误</option><option>没意向</option><option>进一步跟进</option></select></div></div></div><div class="dialog-foot"><button class="secondary" type="button" data-close="leadDialog">取消</button><button class="primary" type="submit">保存</button></div></form></dialog>
   <dialog id="taskDialog"><form id="taskForm"><div class="dialog-head"><h2 id="taskDialogTitle">新建采集任务</h2><button class="icon-btn" type="button" data-close="taskDialog" aria-label="关闭">×</button></div><div class="dialog-body"><input type="hidden" name="id"><div class="field"><label>任务名称</label><input name="name" maxlength="160" placeholder="默认使用关键词"></div><div class="field"><label>行业 / 产品关键词 *</label><input name="keyword" maxlength="100" required placeholder="例如：汽配、照明、家具"></div><div class="field"><label>目标新增数量</label><input name="target_count" type="number" min="1" max="100" value="10" required></div></div><div class="dialog-foot"><button class="secondary" type="button" data-close="taskDialog">取消</button><button class="primary" type="submit">保存任务</button></div></form></dialog>
-  <dialog id="staffDialog"><form id="staffForm"><div class="dialog-head"><h2>新增员工账号</h2><button class="icon-btn" type="button" data-close="staffDialog" aria-label="关闭">×</button></div><div class="dialog-body"><p style="margin-top:0;color:#687573">员工首次登录后建议自行修改初始密码。</p><div class="field"><label>员工邮箱 *</label><input name="email" type="email" required></div><div class="field"><label>初始密码（至少 10 位）*</label><input name="password" type="password" minlength="10" required></div></div><div class="dialog-foot"><button class="secondary" type="button" data-close="staffDialog">取消</button><button class="primary" type="submit">创建账号</button></div></form></dialog>
-  <dialog id="leadDetails" class="drawer"><div class="dialog-head"><h2>线索详情</h2><button class="icon-btn" type="button" data-close="leadDetails" aria-label="关闭">×</button></div><div class="dialog-body"><dl id="leadDetailFields" class="detail-grid"></dl></div></dialog>
+  <dialog id="staffDialog"><form id="staffForm"><div class="dialog-head"><h2>新增员工账号</h2><button class="icon-btn" type="button" data-close="staffDialog" aria-label="关闭">×</button></div><div class="dialog-body"><p style="margin-top:0;color:#687573">员工首次登录后建议自行修改初始密码。</p><div class="field"><label>员工账号 *</label><input name="username" autocomplete="username" required></div><div class="field"><label>初始密码（至少 6 位）*</label><input name="password" type="password" minlength="6" required></div></div><div class="dialog-foot"><button class="secondary" type="button" data-close="staffDialog">取消</button><button class="primary" type="submit">创建账号</button></div></form></dialog>
+  <dialog id="leadDetails" class="drawer"><div class="dialog-head"><h2>线索详情</h2><button id="leadDetailEdit" class="secondary" type="button">编辑</button></div><div class="dialog-body"><dl id="leadDetailFields" class="detail-grid"></dl></div></dialog>
   <script>
     const $ = (id) => document.getElementById(id);
     const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -53,6 +53,7 @@
     let currentUser = null;
     let leads = [];
     let staff = [];
+    let detailLead = null;
     async function api(path, options = {}) {
       const response = await fetch(path, {credentials:"same-origin", ...options, headers:{"Content-Type":"application/json", ...(options.headers || {})}});
       const data = await response.json().catch(() => ({}));
@@ -74,7 +75,7 @@
         const data=await api("/api/auth/session"); currentUser=data.user;
         const admin=currentUser.role==="admin";
         $("loginView").classList.add("hidden"); $("appView").classList.remove("hidden");
-        $("userLabel").textContent=`${currentUser.email} · ${admin?"管理员":"员工"}`;
+        $("userLabel").textContent=`${currentUser.username} · ${admin?"管理员":"员工"}`;
         $("tasksTab").classList.toggle("hidden",!admin); $("staffTab").classList.toggle("hidden",!admin);
         switchTab("leads"); await Promise.all([loadLeads(),loadStats()]);
       } catch { $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); }
@@ -99,19 +100,20 @@
       const button=$("refreshStaffBtn"); button.disabled=true; button.textContent="刷新中…";
       try {
         staff=(await api("/api/staff")).items;
-        $("staffRows").innerHTML=staff.length?`<div class="employee-row employee-head"><div>员工邮箱</div><div>角色</div><div>创建时间</div></div>`+staff.map(s=>`<div class="employee-row"><strong class="employee-email">${esc(s.email)}</strong><span class="status-pill">普通员工</span><span class="employee-created">${esc(formatDate(s.created_at))}</span></div>`).join(""):"<div class='empty'>暂无员工账号</div>";
+        $("staffRows").innerHTML=staff.length?`<div class="employee-row employee-head"><div>员工账号</div><div>角色</div><div>创建时间</div></div>`+staff.map(s=>`<div class="employee-row"><strong class="employee-email">${esc(s.username)}</strong><span class="status-pill">普通员工</span><span class="employee-created">${esc(formatDate(s.created_at))}</span></div>`).join(""):"<div class='empty'>暂无员工账号</div>";
       } finally { button.disabled=false; button.textContent="刷新"; }
     }
     function formatDate(value) { if(!value)return "-"; const date=new Date(value); return Number.isNaN(date.getTime())?String(value):date.toLocaleString("zh-CN",{hour12:false}); }
     function openLeadDetails(item) {
+      detailLead = item;
       const fields=[["企业名称",item.company_name],["行业",item.industry],["官网",item.website,true],["业务邮箱",item.business_email],["电话",item.phone],["摘要",item.summary],["来源",item.source_url,true],["联系状态",item.status],["结果",item.result||"未判定"],["原因",item.reason],["采集时间",formatDate(item.collected_at)],["更新时间",formatDate(item.updated_at)]];
       $("leadDetailFields").innerHTML=fields.map(([label,value,isUrl])=>{const url=isUrl?safeHttpUrl(value):"";return `<dt>${esc(label)}</dt><dd>${url?`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(value)}</a>`:esc(value)||"-"}</dd>`;}).join("");
       $("leadDetails").showModal();
     }
     function taskStatus(s){return ({draft:"草稿",queued:"排队中",running:"采集中",completed:"已完成",failed:"失败",cancelled:"已取消"})[s]||s;}
-    function openLead(item=null) { const form=$("leadForm"); form.reset(); form.elements.id.value=item?.id||""; $("leadDialogTitle").textContent=item?"编辑线索":"新增线索"; for(const key of ["company_name","industry","website","business_email","phone","summary","source_url","status","result","reason"]) if(item && form.elements[key]) form.elements[key].value=item[key]||""; $("leadDialog").showModal(); }
+    function openLead(item=null) { const form=$("leadForm"); form.reset(); form.elements.id.value=item?.id||""; $("leadDialogTitle").textContent=item?"编辑线索":"新增线索"; for(const key of ["company_name","industry","website","business_email","phone","summary","source_url","status","result","reason"]) if(item && form.elements[key]) form.elements[key].value=item[key]||""; if($("leadDetails").open) $("leadDetails").close(); $("leadDialog").showModal(); }
     function openTask(item=null) { const form=$("taskForm"); form.reset(); form.elements.id.value=item?.id||""; form.elements.target_count.value=item?.target_count||10; $("taskDialogTitle").textContent=item?"编辑任务":"新建采集任务"; for(const key of ["name","keyword"]) if(item) form.elements[key].value=item[key]||""; $("taskDialog").showModal(); }
-    $("loginForm").addEventListener("submit",async e=>{e.preventDefault(); $("loginError").textContent=""; try{await api("/api/auth/login",{method:"POST",body:JSON.stringify({email:$("loginEmail").value,password:$("loginPassword").value})}); await boot();}catch(err){$("loginError").textContent=err.message;}});
+    $("loginForm").addEventListener("submit",async e=>{e.preventDefault(); $("loginError").textContent=""; try{await api("/api/auth/login",{method:"POST",body:JSON.stringify({username:$("loginUsername").value,password:$("loginPassword").value})}); await boot();}catch(err){$("loginError").textContent=err.message;}});
     $("logoutBtn").addEventListener("click",async()=>{await api("/api/auth/logout",{method:"POST",body:"{}"}); boot();});
     $("leadsTab").addEventListener("click",()=>switchTab("leads")); $("tasksTab").addEventListener("click",()=>switchTab("tasks")); $("staffTab").addEventListener("click",()=>switchTab("staff"));
     $("newLeadBtn").addEventListener("click",()=>openLead()); $("newTaskBtn").addEventListener("click",()=>openTask());
@@ -126,7 +128,9 @@
     $("leadRows").addEventListener("click",async e=>{const button=e.target.closest("button[data-action]");if(!button)return;const row=button.closest("tr"),item=leads.find(x=>x.id===row.dataset.id);if(!item)return;if(button.dataset.action==="detail"){openLeadDetails(item);return;}if(button.dataset.action==="edit"){openLead(item);return;}if(button.dataset.action==="delete"&&confirm(`确定删除“${item.company_name}”吗？`)){try{await api(`/api/leads/${encodeURIComponent(item.id)}`,{method:"DELETE"});await loadLeads();}catch(err){showNotice(err.message);}}});
     $("taskRows").addEventListener("click",async e=>{const button=e.target.closest("button[data-task]");if(!button)return;const row=button.closest(".task-row"),id=row.dataset.id,tasks=await api("/api/tasks"),item=tasks.items.find(t=>t.id===id);try{switch(button.dataset.task){case"start":await api(`/api/tasks/${id}/start`,{method:"POST",body:"{}"});break;case"cancel":await api(`/api/tasks/${id}/cancel`,{method:"POST",body:"{}"});break;case"edit":openTask(item);return;case"delete":if(!confirm(`删除任务“${item.name}”？已入库线索会保留。`))return;await api(`/api/tasks/${id}`,{method:"DELETE"});break;}await loadTasks();}catch(err){showNotice(err.message,"taskNotice");}});
     $("taskRows").addEventListener("dblclick",e=>{const row=e.target.closest(".task-row");if(!row)return;api("/api/tasks").then(d=>openTask(d.items.find(t=>t.id===row.dataset.id))).catch(err=>showNotice(err.message,"taskNotice"));});
-    $("staffForm").addEventListener("submit",async e=>{e.preventDefault();const form=e.currentTarget;const data=Object.fromEntries(new FormData(form));try{const r=await api("/api/staff",{method:"POST",body:JSON.stringify(data)});$("staffDialog").close();form.reset();await loadStaff();showNotice(`员工账号已创建：${r.item.email}`,"staffNotice");}catch(err){showNotice(err.message,"staffNotice");}});
+    $("staffForm").addEventListener("submit",async e=>{e.preventDefault();const form=e.currentTarget;const data=Object.fromEntries(new FormData(form));try{const r=await api("/api/staff",{method:"POST",body:JSON.stringify(data)});$("staffDialog").close();form.reset();await loadStaff();showNotice(`员工账号已创建：${r.item.username}`,"staffNotice");}catch(err){showNotice(err.message,"staffNotice");}});
+    $("leadDetailEdit").addEventListener("click",()=>{if(detailLead) openLead(detailLead);});
+    $("leadDetails").addEventListener("click",e=>{if(e.target===$("leadDetails")) $("leadDetails").close();});
     document.querySelectorAll("[data-close]").forEach(button=>button.addEventListener("click",()=>$(button.dataset.close).close()));
     boot();setInterval(()=>{if(currentUser){loadStats().catch(()=>{});if(!$("tasksPanel").classList.contains("hidden"))loadTasks().catch(()=>{});}},10000);
   </script>
