@@ -62,6 +62,37 @@ class LeadAgentTests(unittest.TestCase):
         self.assertEqual(payload["target_region"], "广东")
         self.assertEqual(payload["query_examples"][0], "汽配 制造商 出口 官网")
 
+    def test_general_trade_topic_keeps_company_type_without_manufacturer_assumption(self):
+        with patch("lead_agent._call_model_json") as call_model:
+            queries = _plan_search_queries("进出口贸易公司", "广东")
+
+        self.assertEqual(len(queries), 3)
+        self.assertIn("进出口贸易公司 广东 进出口业务 公司 官网 产品", queries)
+        self.assertIn("import export trading company", queries[2])
+        self.assertFalse(any("制造商" in query or "manufacturer" in query for query in queries))
+        call_model.assert_not_called()
+
+    def test_general_trade_topic_qualifies_explicit_trade_business_with_verbatim_evidence(self):
+        lead = Lead(
+            company="Example Trading", website="https://example.com", location="待核实",
+            industry="进出口贸易公司", public_business_email="", public_business_phone="",
+            score=30, score_reason="页面出现进出口业务信号",
+            evidence="企业主营进出口贸易及国际供应链服务",
+            source_url="https://example.com/about", contact_source_url="https://example.com/about",
+            collected_at="2026-10-26T00:00:00+00:00",
+        )
+        with patch("lead_agent._call_model_json", return_value={"items": [
+            {"index": 0, "qualified": True, "export_signal": True, "score": 82,
+             "industry": "国际贸易", "reason": "页面明确经营进出口贸易",
+             "evidence_quotes": ["主营进出口贸易"]},
+        ]}) as call_model:
+            results = _qualify_leads([lead], "进出口贸易公司", "")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].evidence, "主营进出口贸易")
+        payload = call_model.call_args.args[1]
+        self.assertTrue(payload["general_trade_company_query"])
+
     def test_reads_openai_sdk_configuration(self):
         with patch.dict("os.environ", {
             "OPENAI_API_KEY": "test-key",
