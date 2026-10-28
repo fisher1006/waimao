@@ -1,23 +1,32 @@
+"""线索采集 CRM 的业务层：账号、线索、任务、查询前沿与后台采集 Worker。"""
 from __future__ import annotations
 
-import json
 import hashlib
 import hmac
+import json
 import os
-import re
 import secrets
-import sqlite3
 import threading
 import time
-import urllib.parse
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-import requests
+import db
+from lead_agent import (
+    Lead,
+    ai_plan_queries,
+    collect_for_queries,
+    normalize_domain,
+    normalize_phone,
+    plan_queries,
+    validate_phone,
+)
 
-from lead_agent import run_ai_lead_agent_detailed
+CONTACT_RESULTS = ("未接通", "号码无效", "无需求", "有需求", "待跟进", "已成交")
+CONTACT_STATUSES = ("待联系", "已联系")
+TASK_STATUSES = ("draft", "queued", "running", "completed", "failed", "cancelled")
 
 
 class CRMError(Exception):
@@ -26,1142 +35,941 @@ class CRMError(Exception):
         self.status = status
 
 
-ROOT = Path(__file__).resolve().parent
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _database_mode() -> str:
-    mode = os.getenv("CRM_DATABASE", "local").strip().lower()
-    if mode not in {"local", "supabase"}:
-        raise CRMError("CRM_DATABASE 只能是 local 或 supabase。", 500)
-    return mode
+def _today() -> str:
+    return datetime.now().astimezone().date().isoformat()
 
 
-def _local_db_path() -> Path:
-    path = Path(os.getenv("CRM_SQLITE_PATH", str(ROOT / "data" / "waimao.sqlite3"))).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+def _today_start_utc() -> str:
+    start = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc).isoformat()
 
 
-def _connect_local() -> sqlite3.Connection:
-    connection = sqlite3.connect(_local_db_path(), timeout=10)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 10000")
-    return connection
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def _normalize_username(username: str) -> str:
-    return username.strip().lower()
-
-
-def init_local_database() -> None:
-    with _connect_local() as db:
-        db.executescript("""
-            PRAGMA journal_mode = WAL;
-            CREATE TABLE IF NOT EXISTS profiles (
-              user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, role TEXT NOT NULL
-                CHECK(role IN ('admin','employee')), password_hash TEXT NOT NULL,
-              active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
-              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-              access_token TEXT PRIMARY KEY, refresh_token TEXT NOT NULL UNIQUE,
-              user_id TEXT NOT NULL REFERENCES profiles(user_id) ON DELETE CASCADE,
-              expires_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS tasks (
-              id TEXT PRIMARY KEY, name TEXT NOT NULL, keyword TEXT NOT NULL,
-              target_count INTEGER NOT NULL CHECK(target_count BETWEEN 1 AND 100),
-              status TEXT NOT NULL DEFAULT 'draft', progress_count INTEGER NOT NULL DEFAULT 0,
-              error_message TEXT, created_by TEXT REFERENCES profiles(user_id),
-              started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS tasks_status_created_idx ON tasks(status, created_at);
-            CREATE TABLE IF NOT EXISTS task_runs (
-              id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-              keyword TEXT NOT NULL, target_count INTEGER NOT NULL,
-              status TEXT NOT NULL DEFAULT 'queued'
-                CHECK(status IN ('queued','running','completed','failed','cancelled')),
-              search_queries TEXT NOT NULL DEFAULT '[]', search_results INTEGER NOT NULL DEFAULT 0,
-              pages_fetched INTEGER NOT NULL DEFAULT 0, qualified_count INTEGER NOT NULL DEFAULT 0,
-              contactable_count INTEGER NOT NULL DEFAULT 0, existing_count INTEGER NOT NULL DEFAULT 0,
-              inserted_count INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '',
-              error_message TEXT, started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS task_runs_task_created_idx ON task_runs(task_id, created_at);
-            CREATE TABLE IF NOT EXISTS leads (
-              id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-              company_name TEXT NOT NULL, website TEXT NOT NULL, website_domain TEXT NOT NULL UNIQUE,
-              business_email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
-              source_url TEXT NOT NULL, industry TEXT NOT NULL DEFAULT '',
-              status TEXT NOT NULL DEFAULT '待联系' CHECK(status IN ('待联系','已联系')),
-              result TEXT CHECK(result IN ('有效','无效') OR result IS NULL),
-              reason TEXT CHECK(reason IN ('空号','无人接听','号码错误','没意向','进一步跟进') OR reason IS NULL),
-              collected_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-              updated_by TEXT REFERENCES profiles(user_id),
-              CHECK((result IS DISTINCT FROM '有效' OR reason IS NULL)
-                AND (result IS DISTINCT FROM '无效' OR reason IS NOT NULL))
-            );
-            CREATE INDEX IF NOT EXISTS leads_status_result_idx ON leads(status, result);
-            CREATE INDEX IF NOT EXISTS leads_task_idx ON leads(task_id);
-        """)
-        profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
-        if "active" not in profile_columns:
-            db.execute("ALTER TABLE profiles ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-            profile_columns.add("active")
-        if "username" not in profile_columns:
-            db.execute("ALTER TABLE profiles ADD COLUMN username TEXT")
-            db.execute("UPDATE profiles SET username=email WHERE username IS NULL OR username=''" )
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS profiles_username_unique_idx ON profiles(username)")
-        task_run_columns = {row[1] for row in db.execute("PRAGMA table_info(task_runs)").fetchall()}
-        for column in ("contactable_count", "existing_count"):
-            if column not in task_run_columns:
-                db.execute(f"ALTER TABLE task_runs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
-        username = _normalize_username(os.getenv("LOCAL_ADMIN_USERNAME", "admin"))
-        password = os.getenv("LOCAL_ADMIN_PASSWORD", "ChangeMe123!")
-        if not username or len(password) < 6:
-            raise CRMError("本地管理员账号不能为空，密码至少 6 位。", 500)
-        existing = db.execute("SELECT user_id FROM profiles WHERE lower(username)=?", (username,)).fetchone()
-        if not existing:
-            user_id = str(uuid.uuid4())
-            now = datetime.now(timezone.utc).isoformat()
-            profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
-            profile = {
-                "user_id": user_id, "username": username, "role": "admin",
-                "password_hash": _password_hash(password), "active": 1,
-                "created_at": now, "updated_at": now,
-            }
-            # 旧本地数据库可能仍有历史 email 非空列；它不参与认证，只为避免启动时破坏旧数据。
-            if "email" in profile_columns:
-                profile["email"] = f"{user_id}@legacy.invalid"
-            db.execute(
-                f"INSERT INTO profiles({','.join(profile)}) VALUES({','.join('?' for _ in profile)})",
-                list(profile.values()),
-            )
+def _as_bool(value: Any) -> bool:
+    return value is True or str(value).strip().lower() in {"1", "true", "on", "yes"}
 
 
 def _password_hash(password: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 180_000)
-    return f"{salt.hex()}:{digest.hex()}"
+    value = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}:{value.hex()}"
 
 
 def _password_matches(password: str, encoded: str) -> bool:
     try:
-        salt_hex, digest_hex = encoded.split(":", 1)
-        actual = _password_hash(password, bytes.fromhex(salt_hex)).split(":", 1)[1]
-        return hmac.compare_digest(actual, digest_hex)
+        salt, expected = encoded.split(":", 1)
+        actual = _password_hash(password, bytes.fromhex(salt)).split(":", 1)[1]
+        return hmac.compare_digest(actual, expected)
     except (ValueError, TypeError):
         return False
 
 
+_initialized_for: str | None = None
+_init_lock = threading.Lock()
+
+
+def init_database() -> None:
+    """建表并确保管理员存在；同一个数据库只执行一次。"""
+    global _initialized_for
+    key = db.database_url() or str(db.sqlite_path())
+    with _init_lock:
+        if _initialized_for == key:
+            return
+        db.ensure_schema()
+        with db.connect() as conn:
+            count = conn.execute("SELECT COUNT(*) AS n FROM waimao.profiles").fetchone()["n"]
+            if count == 0:
+                username = os.getenv("ADMIN_USERNAME", "admin").strip().lower()
+                password = os.getenv("ADMIN_PASSWORD", "ChangeMe123!")
+                now = _now()
+                conn.execute(
+                    "INSERT INTO waimao.profiles(user_id,username,role,password_hash,active,created_at,updated_at) "
+                    "VALUES(?,?,'admin',?,1,?,?)",
+                    (str(uuid.uuid4()), username, _password_hash(password), now, now),
+                )
+        _initialized_for = key
+
+
 def _create_session(user_id: str) -> dict[str, Any]:
-    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(40)
+    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     expires = int(time.time()) + 3600
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (access, refresh, user_id, expires))
-    else:
-        _db("POST", "sessions", body={
-            "access_token": access, "refresh_token": refresh,
-            "user_id": user_id, "expires_at": expires,
-        })
-    return {"access_token": access, "refresh_token": refresh, "expires_in": 3600}
-
-
-def revoke_session(access_token: str = "", refresh_token: str = "") -> None:
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            if access_token:
-                db.execute("DELETE FROM sessions WHERE access_token=?", (access_token,))
-            if refresh_token:
-                db.execute("DELETE FROM sessions WHERE refresh_token=?", (refresh_token,))
-        return
-    if access_token:
-        _db("DELETE", "sessions", query={"access_token": f"eq.{access_token}"})
-    if refresh_token:
-        _db("DELETE", "sessions", query={"refresh_token": f"eq.{refresh_token}"})
-
-
-def _settings() -> tuple[str, str]:
-    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-    secret = os.getenv("SUPABASE_SECRET_KEY", "").strip()
-    if not url or not secret:
-        raise CRMError("后端尚未配置 SUPABASE_URL 和 SUPABASE_SECRET_KEY。", 503)
-    return url, secret
-
-
-def _request(method: str, path: str, *, key: str, token: str = "", schema: str = "", **kwargs: Any) -> Any:
-    url, _ = _settings()
-    headers = {"apikey": key, "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if schema:
-        headers["Accept-Profile"] = schema
-        if method.upper() not in {"GET", "HEAD"}:
-            headers["Content-Profile"] = schema
-    if kwargs.pop("prefer_return", False):
-        headers["Prefer"] = "return=representation"
-    headers.update(kwargs.pop("headers", {}))
-    try:
-        response = requests.request(method, url + path, headers=headers, timeout=(5, 30), **kwargs)
-    except requests.RequestException as exc:
-        raise CRMError("无法连接 Supabase，请检查 URL 和网络。", 502) from exc
-    if response.status_code >= 400:
-        try:
-            detail = response.json().get("message") or response.json().get("msg") or ""
-        except (ValueError, AttributeError):
-            detail = ""
-        raise CRMError(str(detail)[:400] or "Supabase 请求失败。", response.status_code)
-    if response.status_code == 204 or not response.content:
-        return None
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise CRMError("Supabase 返回格式错误。", 502) from exc
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO waimao.sessions(access_token,refresh_token,user_id,expires_at) VALUES(?,?,?,?)",
+            (access, refresh, user_id, expires),
+        )
+    return {"access_token": access, "refresh_token": refresh, "expires_at": expires, "expires_in": 3600}
 
 
 def login(username: str, password: str) -> dict[str, Any]:
-    username = _normalize_username(username)
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            user = db.execute("SELECT * FROM profiles WHERE lower(username)=?", (username,)).fetchone()
-        if (not user or not user["active"]
-                or not _password_matches(password, user["password_hash"])):
-            raise CRMError("账号或密码错误。", 401)
-        return _create_session(user["user_id"])
-    profiles = _db("GET", "profiles", query={
-            "select": "user_id,username,role,password_hash,active", "username": f"eq.{username}", "limit": "1",
-    }) or []
-    if (not profiles or not profiles[0].get("active", True)
-            or not _password_matches(password, profiles[0].get("password_hash", ""))):
+    init_database()
+    with db.connect() as conn:
+        user = conn.execute(
+            "SELECT * FROM waimao.profiles WHERE username=? AND active=1",
+            (username.strip().lower(),),
+        ).fetchone()
+    if not user or not _password_matches(password, user["password_hash"]):
         raise CRMError("账号或密码错误。", 401)
-    return _create_session(profiles[0]["user_id"])
-
-
-def refresh_session(refresh_token: str) -> dict[str, Any]:
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            session = db.execute("SELECT * FROM sessions WHERE refresh_token=?", (refresh_token,)).fetchone()
-            if not session:
-                raise CRMError("登录已过期，请重新登录。", 401)
-            user_id = session["user_id"]
-            db.execute("DELETE FROM sessions WHERE refresh_token=?", (refresh_token,))
-        return _create_session(user_id)
-    sessions = _db("GET", "sessions", query={
-        "select": "user_id", "refresh_token": f"eq.{refresh_token}", "limit": "1",
-    }) or []
-    if not sessions:
-        raise CRMError("登录已过期，请重新登录。", 401)
-    _db("DELETE", "sessions", query={"refresh_token": f"eq.{refresh_token}"})
-    return _create_session(sessions[0]["user_id"])
+    return _create_session(user["user_id"])
 
 
 def get_user(access_token: str) -> dict[str, Any]:
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            row = db.execute("""
-              SELECT p.user_id AS id,p.username,p.role AS crm_role,s.expires_at
-              FROM sessions s JOIN profiles p ON p.user_id=s.user_id
-              WHERE s.access_token=? AND p.active=1
-            """, (access_token,)).fetchone()
-        if not row or row["expires_at"] <= int(time.time()):
+    init_database()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT p.user_id AS id,p.username,p.role AS crm_role,s.expires_at "
+            "FROM waimao.sessions s JOIN waimao.profiles p ON p.user_id=s.user_id "
+            "WHERE s.access_token=? AND p.active=1",
+            (access_token,),
+        ).fetchone()
+        if not row or int(row["expires_at"]) <= int(time.time()):
             if row:
-                with _connect_local() as db:
-                    db.execute("DELETE FROM sessions WHERE access_token=?", (access_token,))
+                conn.execute("DELETE FROM waimao.sessions WHERE access_token=?", (access_token,))
             raise CRMError("登录已过期，请重新登录。", 401)
-        return dict(row)
-    sessions = _db("GET", "sessions", query={
-        "select": "user_id,expires_at", "access_token": f"eq.{access_token}", "limit": "1",
-    }) or []
-    if not sessions or int(sessions[0]["expires_at"]) <= int(time.time()):
-        if sessions:
-            _db("DELETE", "sessions", query={"access_token": f"eq.{access_token}"})
-        raise CRMError("登录已过期，请重新登录。", 401)
-    profiles = _db("GET", "profiles", query={
-        "select": "user_id,username,role,active", "user_id": f"eq.{sessions[0]['user_id']}", "limit": "1",
-    }) or []
-    if (not profiles or profiles[0].get("role") not in {"admin", "employee"}
-            or not profiles[0].get("active", True)):
-        raise CRMError("账号尚未分配 CRM 角色，请联系管理员。", 403)
-    profile = profiles[0]
-    return {
-        "id": profile["user_id"], "username": profile["username"],
-        "crm_role": profile["role"], "expires_at": sessions[0]["expires_at"],
-    }
+    return row
 
 
-def _db(method: str, resource: str, *, query: dict[str, str] | None = None, body: Any = None,
-        prefer_return: bool = False, resolution: str = "") -> Any:
-    if _database_mode() == "local":
-        return _local_db(method, resource, query or {}, body, resolution)
-    _, secret = _settings()
-    params = urllib.parse.urlencode(query or {}, safe="(),.*")
-    path = f"/rest/v1/{resource}" + (f"?{params}" if params else "")
-    extra_headers = {"Content-Type": "application/json"}
-    if resolution:
-        extra_headers["Prefer"] = f"resolution={resolution},return=representation"
-    result = _request(
-        method, path, key=secret, schema="waimao",
-        json=body if body is not None else None, prefer_return=prefer_return,
-        headers=extra_headers,
-    )
-    return result
+def refresh_session(refresh_token: str) -> dict[str, Any]:
+    init_database()
+    with db.connect() as conn:
+        session = conn.execute(
+            "SELECT user_id FROM waimao.sessions WHERE refresh_token=?", (refresh_token,)
+        ).fetchone()
+        if not session:
+            raise CRMError("登录已过期，请重新登录。", 401)
+        conn.execute("DELETE FROM waimao.sessions WHERE refresh_token=?", (refresh_token,))
+    return _create_session(session["user_id"])
 
 
-def _delete_sessions_for_user(user_id: str) -> None:
-    """按数据库模式撤销账号的全部会话。"""
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
-        return
-    _db("DELETE", "sessions", query={"user_id": f"eq.{user_id}"})
+def revoke_session(access_token: str = "", refresh_token: str = "") -> None:
+    init_database()
+    with db.connect() as conn:
+        if access_token:
+            conn.execute("DELETE FROM waimao.sessions WHERE access_token=?", (access_token,))
+        if refresh_token:
+            conn.execute("DELETE FROM waimao.sessions WHERE refresh_token=?", (refresh_token,))
 
 
-def init_supabase_database() -> None:
-    """初始化 Supabase 中的 CRM 管理员，不依赖 Supabase Auth。"""
-    if _database_mode() != "supabase":
-        return
-    username = _normalize_username(os.getenv("SUPABASE_ADMIN_USERNAME", ""))
-    password = os.getenv("SUPABASE_ADMIN_PASSWORD", "")
-    if not username or any(char.isspace() for char in username) or len(password) < 6:
-        raise CRMError("Supabase 模式需要配置 SUPABASE_ADMIN_USERNAME，且管理员密码至少 6 位。", 500)
-    profiles = _db("GET", "profiles", query={
-        "select": "user_id,username,role,active", "username": f"eq.{username}", "limit": "1",
-    }) or []
-    if not profiles:
-        now = datetime.now(timezone.utc).isoformat()
-        _db("POST", "profiles", body={
-            "user_id": str(uuid.uuid4()), "username": username, "role": "admin",
-            "password_hash": _password_hash(password), "active": True,
-            "created_at": now, "updated_at": now,
-        })
-    elif profiles[0].get("role") != "admin":
-        raise CRMError("SUPABASE_ADMIN_USERNAME 已被普通员工账号占用，请更换管理员账号。", 500)
+# ---------------------------------------------------------------- leads
 
-
-_LOCAL_COLUMNS = {
-    "profiles": {"user_id", "username", "role", "password_hash", "active", "created_at", "updated_at"},
-    "tasks": {"id", "name", "keyword", "target_count", "status", "progress_count",
-              "error_message", "created_by", "started_at", "finished_at", "created_at", "updated_at"},
-    "task_runs": {"id", "task_id", "keyword", "target_count", "status", "search_queries",
-                   "search_results", "pages_fetched", "qualified_count", "contactable_count", "existing_count",
-                   "inserted_count", "model",
-                   "error_message", "started_at", "finished_at", "created_at", "updated_at"},
-    "leads": {"id", "task_id", "company_name", "website", "website_domain", "business_email", "phone",
-              "summary", "source_url", "industry", "status", "result", "reason", "collected_at",
-              "updated_at", "updated_by"},
-}
-
-
-def _local_where(query: dict[str, str], resource: str) -> tuple[str, list[Any]]:
+def _lead_where(search: str = "", contact_status: str = "", contact_result: str = "",
+                channel: str = "", qualification: str = "") -> tuple[str, list[Any]]:
     clauses: list[str] = []
     values: list[Any] = []
-    columns = _LOCAL_COLUMNS[resource]
-    for key, value in query.items():
-        if key in {"select", "order", "limit", "offset", "on_conflict", "or"}:
-            continue
-        if key not in columns:
-            raise CRMError("本地数据库查询字段不支持。", 400)
-        operator, separator, expected = value.partition(".")
-        if not separator:
-            raise CRMError("本地数据库筛选格式错误。", 400)
-        if operator == "eq":
-            clauses.append(f'"{key}" = ?')
-            values.append(expected)
-        elif operator == "ilike":
-            clauses.append(f'lower("{key}") LIKE lower(?)')
-            values.append(expected.replace("*", "%"))
-        else:
-            raise CRMError("本地数据库筛选操作不支持。", 400)
-    if query.get("or") and resource == "leads":
-        match = re.fullmatch(r"\((company_name|website_domain|industry)\.ilike\.\*(.*?)\*,(company_name|website_domain|industry)\.ilike\.\*(.*?)\*,(company_name|website_domain|industry)\.ilike\.\*(.*?)\*\)", query["or"])
-        if not match:
-            raise CRMError("本地数据库搜索格式错误。", 400)
-        pieces = []
-        for field, term in zip(match.groups()[::2], match.groups()[1::2]):
-            if field not in columns:
-                raise CRMError("本地数据库搜索字段无效。", 400)
-            pieces.append(f'lower("{field}") LIKE lower(?)')
-            values.append(f"%{term}%")
-        clauses.append("(" + " OR ".join(pieces) + ")")
-    return (" WHERE " + " AND ".join(clauses) if clauses else ""), values
-
-
-def _local_db(method: str, resource: str, query: dict[str, str], body: Any, resolution: str) -> Any:
-    if resource not in _LOCAL_COLUMNS:
-        raise CRMError("本地数据库资源不支持。", 400)
-    method, columns = method.upper(), _LOCAL_COLUMNS[resource]
-    where, values = _local_where(query, resource)
-    with _connect_local() as db:
-        if method == "GET":
-            selected = query.get("select", "*")
-            fields = list(columns) if selected == "*" else [x.strip() for x in selected.split(",")]
-            if not fields or any(field not in columns for field in fields):
-                raise CRMError("本地数据库返回字段无效。", 400)
-            sql = f'SELECT {",".join(chr(34) + field + chr(34) for field in fields)} FROM "{resource}"{where}'
-            order = query.get("order", "")
-            if order:
-                order_field, _, direction = order.partition(".")
-                if order_field not in columns or direction.lower() not in {"asc", "desc"}:
-                    raise CRMError("本地数据库排序无效。", 400)
-                sql += f' ORDER BY "{order_field}" {direction.upper()}'
-            limit = int(query.get("limit", "500"))
-            offset = int(query.get("offset", "0"))
-            sql += " LIMIT ? OFFSET ?"
-            return [dict(row) for row in db.execute(
-                sql, [*values, max(1, min(limit, 10000)), max(0, offset)]
-            ).fetchall()]
-
-        rows = body if isinstance(body, list) else [body or {}]
-        output = []
-        if method == "POST":
-            for item in rows:
-                item = dict(item)
-                now = datetime.now(timezone.utc).isoformat()
-                item.setdefault("id", str(uuid.uuid4()))
-                if resource in {"profiles", "tasks"}:
-                    item.setdefault("created_at", now)
-                item.setdefault("updated_at", now)
-                if resource == "tasks":
-                    item.setdefault("status", "draft")
-                    item.setdefault("progress_count", 0)
-                if resource == "leads":
-                    item.setdefault("collected_at", now)
-                if not item or any(k not in columns for k in item):
-                    raise CRMError("本地数据库写入字段无效。", 400)
-                names = list(item)
-                conflict = query.get("on_conflict", "")
-                if resolution == "merge-duplicates" and conflict == "website_domain" and resource == "leads":
-                    assignments = []
-                    for key in names:
-                        if key in {"id", "website_domain"}:
-                            continue
-                        if key in {"business_email", "phone", "summary", "source_url", "industry", "collected_at"}:
-                            assignments.append(
-                                f'"{key}" = CASE WHEN excluded."{key}" <> \'\' THEN excluded."{key}" ELSE "leads"."{key}" END'
-                            )
-                        else:
-                            assignments.append(f'"{key}" = excluded."{key}"')
-                    db.execute(
-                        f'INSERT INTO "leads" ({",".join(chr(34) + key + chr(34) for key in names)}) '
-                        f'VALUES ({",".join("?" for _ in names)}) '
-                        f'ON CONFLICT("website_domain") DO UPDATE SET {",".join(assignments)}',
-                        [item[k] for k in names],
-                    )
-                    row = db.execute('SELECT * FROM "leads" WHERE "website_domain" = ?', (item["website_domain"],)).fetchone()
-                    if row:
-                        output.append(dict(row))
-                else:
-                    ignore = bool(resolution and conflict == "website_domain" and resource == "leads")
-                    verb = "INSERT OR IGNORE" if ignore else "INSERT"
-                    db.execute(f'{verb} INTO "{resource}" ({",".join(chr(34) + key + chr(34) for key in names)}) VALUES ({",".join("?" for _ in names)})',
-                               [item[k] for k in names])
-                    if db.execute("SELECT changes()").fetchone()[0]:
-                        output.append(dict(item))
-            return output
-
-        if method == "PATCH":
-            item = dict(body or {})
-            if not item or any(k not in columns for k in item):
-                raise CRMError("本地数据库更新字段无效。", 400)
-            item["updated_at"] = datetime.now(timezone.utc).isoformat()
-            set_sql = ",".join(f'"{key}" = ?' for key in item)
-            selected = query.get("select", "*")
-            fields = list(columns) if selected == "*" else [x.strip() for x in selected.split(",")]
-            if any(field not in columns for field in fields):
-                raise CRMError("本地数据库返回字段无效。", 400)
-            returning = ",".join(chr(34) + field + chr(34) for field in fields)
-            return [dict(row) for row in db.execute(
-                f'UPDATE "{resource}" SET {set_sql}{where} RETURNING {returning}',
-                [*item.values(), *values],
-            ).fetchall()]
-
-        if method == "DELETE":
-            db.execute(f'DELETE FROM "{resource}"{where}', values)
-            return None
-    raise CRMError("本地数据库操作不支持。", 400)
-
-
-def _lead_query(search: str = "", status: str = "", result: str = "") -> dict[str, str]:
-    query: dict[str, str] = {}
     if search:
-        safe = search.replace("%", "").replace(",", " ")[:100]
-        query["or"] = f"(company_name.ilike.*{safe}*,website_domain.ilike.*{safe}*,industry.ilike.*{safe}*)"
-    if status in {"待联系", "已联系"}:
-        query["status"] = f"eq.{status}"
-    if result in {"有效", "无效"}:
-        query["result"] = f"eq.{result}"
-    return query
+        like = f"%{search.strip()}%"
+        clauses.append("(LOWER(company_name) LIKE LOWER(?) OR phone_normalized LIKE ? "
+                       "OR LOWER(website_domain) LIKE LOWER(?) OR LOWER(industry) LIKE LOWER(?))")
+        values.extend([like, like, like, like])
+    if contact_status:
+        clauses.append("contact_status=?")
+        values.append(contact_status)
+    if contact_result:
+        clauses.append("(contact_result=? OR contact_result_custom=?)")
+        values.extend([contact_result, contact_result])
+    if channel:
+        clauses.append("discovery_channel=?")
+        values.append(channel)
+    if qualification:
+        clauses.append("qualification_status=?")
+        values.append(qualification)
+    return (" WHERE " + " AND ".join(clauses)) if clauses else "", values
 
 
-def list_leads(search: str = "", status: str = "", result: str = "", limit: int = 300) -> list[dict[str, Any]]:
-    query = {"select": "*", "order": "collected_at.desc", "limit": str(max(1, min(limit, 500)))}
-    query.update(_lead_query(search, status, result))
-    return _db("GET", "leads", query=query) or []
-
-
-def list_leads_page(
-    search: str = "", status: str = "", result: str = "", page: int = 1, page_size: int = 20,
-) -> dict[str, Any]:
+def list_leads_page(search: str = "", contact_status: str = "", contact_result: str = "",
+                    channel: str = "", qualification: str = "", page: int = 1, page_size: int = 20) -> dict[str, Any]:
+    init_database()
     page = max(1, page)
-    page_size = max(1, min(page_size, 100))
-    filters = _lead_query(search, status, result)
-    if _database_mode() == "local":
-        where, values = _local_where(filters, "leads")
-        with _connect_local() as db:
-            total = int(db.execute(f'SELECT COUNT(*) FROM "leads"{where}', values).fetchone()[0])
-        query = {"select": "*", "order": "collected_at.desc", "limit": str(page_size),
-                 "offset": str((page - 1) * page_size), **filters}
-        items = _db("GET", "leads", query=query) or []
-    else:
-        items, total = _supabase_leads_page(filters, page, page_size)
+    page_size = min(max(1, page_size), 200)
+    where, values = _lead_where(search, contact_status, contact_result, channel, qualification)
+    with db.connect() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS n FROM waimao.leads{where}", values).fetchone()["n"]
+        rows = conn.execute(
+            f"SELECT * FROM waimao.leads{where} ORDER BY collected_at DESC LIMIT ? OFFSET ?",
+            [*values, page_size, (page - 1) * page_size],
+        ).fetchall()
     return {
-        "items": items, "page": page, "page_size": page_size, "total": total,
-        "total_pages": (total + page_size - 1) // page_size,
+        "items": rows, "page": page, "page_size": page_size, "total": total,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
     }
 
 
-def _supabase_leads_page(filters: dict[str, str], page: int, page_size: int) -> tuple[list[dict[str, Any]], int]:
-    _, secret = _settings()
-    params = {"select": "*", "order": "collected_at.desc", "limit": str(page_size),
-              "offset": str((page - 1) * page_size), **filters}
-    encoded = urllib.parse.urlencode(params, safe="(),.*")
-    response = requests.get(
-        f"{os.getenv('SUPABASE_URL', '').rstrip('/')}/rest/v1/leads?{encoded}",
-        headers={"apikey": secret, "Authorization": f"Bearer {secret}",
-                 "Accept": "application/json", "Accept-Profile": "waimao",
-                 "Prefer": "count=exact"}, timeout=(5, 30),
-    )
-    if response.status_code >= 400:
-        raise CRMError("Supabase 请求失败。", response.status_code)
-    try:
-        items = response.json() if response.content else []
-    except ValueError as exc:
-        raise CRMError("Supabase 返回格式错误。", 502) from exc
-    content_range = response.headers.get("Content-Range", "")
-    match = re.search(r"/([0-9]+|\*)$", content_range)
-    total = int(match.group(1)) if match and match.group(1) != "*" else len(items)
-    return items, total
+def list_all_leads(search: str = "", contact_status: str = "", contact_result: str = "",
+                   channel: str = "", qualification: str = "") -> list[dict[str, Any]]:
+    init_database()
+    where, values = _lead_where(search, contact_status, contact_result, channel, qualification)
+    with db.connect() as conn:
+        return conn.execute(
+            f"SELECT * FROM waimao.leads{where} ORDER BY collected_at DESC", values
+        ).fetchall()
 
 
-def list_all_leads(search: str = "", status: str = "", result: str = "") -> list[dict[str, Any]]:
-    if _database_mode() == "local":
-        return list_leads(search, status, result, limit=10000)
-    return _supabase_leads_page(_lead_query(search, status, result), 1, 10000)[0]
-
-
-def count_task_leads(task_id: str) -> int:
-    if _database_mode() == "local":
-        with _connect_local() as db:
-            return int(db.execute('SELECT COUNT(*) FROM "leads" WHERE task_id=?', (task_id,)).fetchone()[0])
-    rows = _db("GET", "leads", query={"select": "id", "task_id": f"eq.{task_id}", "limit": "10000"}) or []
-    return len(rows)
-
-
-def create_lead(data: dict[str, Any], user_id: str) -> dict[str, Any]:
-    company = str(data.get("company_name", "")).strip()[:180]
-    website = str(data.get("website", "")).strip()[:500]
-    domain = normalized_domain(website)
-    if not company or not domain:
-        raise CRMError("企业名和有效官网为必填项。")
-    body = {
-        "company_name": company, "website": website, "website_domain": domain,
-        "business_email": str(data.get("business_email", "")).strip()[:254],
-        "phone": str(data.get("phone", "")).strip()[:80],
-        "summary": str(data.get("summary", "")).strip()[:4000],
-        "source_url": str(data.get("source_url", website)).strip()[:1000],
-        "industry": str(data.get("industry", "")).strip()[:180],
-        "status": data.get("status", "待联系"), "result": data.get("result"),
-        "reason": data.get("reason"), "updated_by": user_id,
+def _lead_payload(data: dict[str, Any], task_id: str | None = None, user_id: str = "") -> dict[str, Any]:
+    company = str(data.get("company_name", "")).strip()
+    phone = str(data.get("phone_raw", data.get("phone", ""))).strip()
+    normalized = normalize_phone(phone)
+    if not company:
+        raise CRMError("企业名称不能为空。")
+    if validate_phone(normalized) != "格式通过":
+        raise CRMError("请填写格式有效的联系电话。")
+    now = _now()
+    website = str(data.get("website", "")).strip()
+    return {
+        "id": str(uuid.uuid4()),
+        "task_id": task_id or data.get("task_id") or None,
+        "company_name": company,
+        "phone_raw": phone,
+        "phone_normalized": normalized,
+        "phone_validation_status": "格式通过",
+        "website": website,
+        "website_domain": normalize_domain(website) if website else "",
+        "business_email": str(data.get("business_email", "")).strip(),
+        "contact_name": str(data.get("contact_name", "")).strip(),
+        "location": str(data.get("location", "")).strip(),
+        "industry": str(data.get("industry", "")).strip(),
+        "discovery_channel": str(data.get("discovery_channel", "")).strip(),
+        "discovery_source_url": str(data.get("discovery_source_url", "")).strip(),
+        "contact_source_url": str(data.get("contact_source_url", "")).strip(),
+        "business_evidence": str(data.get("business_evidence", ""))[:4000],
+        "qualification_status": str(data.get("qualification_status", "通过")),
+        "qualification_reason": str(data.get("qualification_reason", ""))[:500],
+        "source_query": str(data.get("source_query", ""))[:200],
+        "contact_status": str(data.get("contact_status", "待联系")),
+        "contact_result": data.get("contact_result") or None,
+        "contact_result_custom": str(data.get("contact_result_custom", "")).strip()[:100],
+        "contact_note": str(data.get("contact_note", ""))[:2000],
+        "collected_at": str(data.get("collected_at") or now),
+        "updated_at": now,
+        "updated_by": user_id,
     }
-    validate_lead_disposition(body)
-    rows = _db("POST", "leads", body=body, prefer_return=True)
-    return (rows or [body])[0]
 
 
-def update_lead(lead_id: str, data: dict[str, Any], user_id: str) -> dict[str, Any]:
-    allowed = {"company_name", "website", "business_email", "phone", "summary", "source_url", "industry", "status", "result", "reason"}
-    body = {key: value for key, value in data.items() if key in allowed}
-    if not body:
-        raise CRMError("没有可更新的字段。")
-    if "website" in body:
-        body["website_domain"] = normalized_domain(str(body["website"]))
-        if not body["website_domain"]:
-            raise CRMError("官网必须是有效的 http/https 地址。")
-    validate_lead_disposition(body)
-    body["updated_by"] = user_id
-    rows = _db("PATCH", "leads", query={"id": f"eq.{lead_id}", "select": "*"}, body=body, prefer_return=True)
-    if not rows:
+def _find_duplicate(conn: Any, payload: dict[str, Any], exclude_id: str = "") -> dict[str, Any] | None:
+    clause = "phone_normalized=?"
+    values: list[Any] = [payload["phone_normalized"]]
+    if payload.get("website_domain"):
+        clause += " OR website_domain=?"
+        values.append(payload["website_domain"])
+    if exclude_id:
+        clause = f"({clause}) AND id<>?"
+        values.append(exclude_id)
+    return conn.execute(f"SELECT id FROM waimao.leads WHERE {clause} LIMIT 1", values).fetchone()
+
+
+def create_lead(data: dict[str, Any], user_id: str = "", task_id: str | None = None) -> dict[str, Any] | None:
+    init_database()
+    payload = _lead_payload(data, task_id, user_id)
+    with db.connect() as conn:
+        if _find_duplicate(conn, payload):
+            return None
+        columns = ",".join(payload)
+        marks = ",".join("?" for _ in payload)
+        conn.execute(f"INSERT INTO waimao.leads({columns}) VALUES({marks})", list(payload.values()))
+        return conn.execute("SELECT * FROM waimao.leads WHERE id=?", (payload["id"],)).fetchone()
+
+
+def update_lead(lead_id: str, data: dict[str, Any], user_id: str = "") -> dict[str, Any]:
+    init_database()
+    aliases = {"phone": "phone_raw", "status": "contact_status", "result": "contact_result", "reason": "contact_note"}
+    allowed = {
+        "company_name", "phone_raw", "website", "business_email", "contact_name", "location", "industry",
+        "discovery_channel", "discovery_source_url", "contact_source_url", "business_evidence",
+        "qualification_status", "qualification_reason", "contact_status", "contact_result",
+        "contact_result_custom", "contact_note",
+    }
+    patch: dict[str, Any] = {}
+    for key, value in data.items():
+        key = aliases.get(key, key)
+        if key in allowed:
+            patch[key] = value
+    if not patch:
+        return get_lead(lead_id)
+    if "company_name" in patch:
+        patch["company_name"] = str(patch["company_name"] or "").strip()
+        if not patch["company_name"]:
+            raise CRMError("企业名称不能为空。")
+    if "phone_raw" in patch:
+        patch["phone_raw"] = str(patch["phone_raw"] or "").strip()
+        patch["phone_normalized"] = normalize_phone(patch["phone_raw"])
+        if validate_phone(patch["phone_normalized"]) != "格式通过":
+            raise CRMError("请填写格式有效的联系电话。")
+    for key in {"business_email", "contact_name", "location", "industry", "discovery_channel",
+                "discovery_source_url", "contact_source_url", "qualification_status",
+                "qualification_reason", "contact_status"}:
+        if key in patch:
+            patch[key] = str(patch[key] or "").strip()
+    if patch.get("contact_status") and patch["contact_status"] not in CONTACT_STATUSES:
+        raise CRMError("联系状态无效。")
+    if patch.get("contact_result") and patch["contact_result"] not in CONTACT_RESULTS:
+        patch["contact_result_custom"] = str(patch.pop("contact_result"))[:100]
+    if patch.get("contact_result") in CONTACT_RESULTS:
+        patch["contact_result_custom"] = ""
+    if "contact_result_custom" in patch:
+        patch["contact_result_custom"] = str(patch["contact_result_custom"] or "")[:100]
+    if "contact_note" in patch:
+        patch["contact_note"] = str(patch["contact_note"] or "")[:2000]
+    if "website" in patch:
+        patch["website"] = str(patch["website"] or "").strip()
+        patch["website_domain"] = normalize_domain(patch["website"]) if patch["website"] else ""
+    patch["updated_at"] = _now()
+    patch["updated_by"] = user_id
+    with db.connect() as conn:
+        current = conn.execute("SELECT * FROM waimao.leads WHERE id=?", (lead_id,)).fetchone()
+        if not current:
+            raise CRMError("线索不存在。", 404)
+        if {"phone_normalized", "website_domain"} & patch.keys():
+            candidate = dict(current)
+            candidate.update(patch)
+            if _find_duplicate(conn, candidate, lead_id):
+                raise CRMError("更新后的企业或电话与已有线索重复。")
+        conn.execute(
+            f"UPDATE waimao.leads SET {','.join(k + '=?' for k in patch)} WHERE id=?",
+            [*patch.values(), lead_id],
+        )
+        return conn.execute("SELECT * FROM waimao.leads WHERE id=?", (lead_id,)).fetchone()
+
+
+def get_lead(lead_id: str) -> dict[str, Any]:
+    init_database()
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM waimao.leads WHERE id=?", (lead_id,)).fetchone()
+    if not row:
         raise CRMError("线索不存在。", 404)
-    return rows[0]
+    return row
 
 
 def delete_lead(lead_id: str) -> None:
-    _db("DELETE", "leads", query={"id": f"eq.{lead_id}"})
+    init_database()
+    with db.connect() as conn:
+        result = conn.execute("DELETE FROM waimao.leads WHERE id=?", (lead_id,))
+        if result.rowcount == 0:
+            raise CRMError("线索不存在。", 404)
 
 
-def validate_lead_disposition(data: dict[str, Any]) -> None:
-    if data.get("status") not in {None, "待联系", "已联系"}:
-        raise CRMError("状态只能是待联系或已联系。")
-    if data.get("result") not in {None, "", "有效", "无效"}:
-        raise CRMError("结果只能是有效或无效。")
-    if data.get("reason") not in {None, "", "空号", "无人接听", "号码错误", "没意向", "进一步跟进"}:
-        raise CRMError("原因不在允许范围内。")
-    if data.get("result") == "有效" and data.get("reason"):
-        raise CRMError("有效线索不需要填写无效原因。")
-    if data.get("result") == "无效" and not data.get("reason"):
-        raise CRMError("无效线索请填写原因。")
+def _feedback_value(row: dict[str, Any], *names: str) -> str:
+    for name in names:
+        value = row.get(name)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
 
 
-def normalized_domain(website: str) -> str:
-    parsed = urllib.parse.urlsplit(website if "://" in website else "https://" + website)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return ""
-    host = parsed.hostname.lower().rstrip(".")
-    if host.startswith("www."):
-        host = host[4:]
-    if any(char.isspace() for char in host):
-        return ""
-    return host
+def import_feedback(rows: list[dict[str, Any]], user_id: str = "") -> dict[str, int]:
+    counts = {"updated": 0, "unmatched": 0, "invalid": 0}
+    init_database()
+    with db.connect() as conn:
+        for row in rows:
+            phone = normalize_phone(_feedback_value(row, "联系电话", "电话", "phone_raw", "phone"))
+            lead_id = _feedback_value(row, "线索 ID", "线索ID", "线索编号", "id")
+            company = _feedback_value(row, "企业名称", "company_name")
+            found = None
+            if lead_id:
+                found = conn.execute("SELECT id FROM waimao.leads WHERE id=?", (lead_id,)).fetchone()
+            else:
+                matches = conn.execute(
+                    "SELECT id FROM waimao.leads WHERE phone_normalized=?", (phone,)
+                ).fetchall() if phone else []
+                if not matches and company:
+                    matches = conn.execute(
+                        "SELECT id FROM waimao.leads WHERE company_name=?", (company,)
+                    ).fetchall()
+                if len(matches) == 1:
+                    found = matches[0]
+            if not found:
+                counts["unmatched"] += 1
+                continue
+            result = _feedback_value(row, "联系结果", "contact_result", "result")
+            custom = _feedback_value(row, "自定义结果", "contact_result_custom", "result_custom")
+            status = _feedback_value(row, "联系状态", "contact_status", "status") or (
+                "已联系" if result or custom else "待联系"
+            )
+            if status not in CONTACT_STATUSES:
+                counts["invalid"] += 1
+                continue
+            if result and result not in CONTACT_RESULTS:
+                if custom:
+                    counts["invalid"] += 1
+                    continue
+                custom, result = result, ""
+            note = _feedback_value(row, "联系备注", "contact_note", "备注", "reason")
+            current = conn.execute(
+                "SELECT contact_status,contact_result,contact_result_custom,contact_note "
+                "FROM waimao.leads WHERE id=?", (found["id"],),
+            ).fetchone()
+            conn.execute(
+                "UPDATE waimao.leads SET contact_status=?,contact_result=?,contact_result_custom=?,"
+                "contact_note=?,updated_at=?,updated_by=? WHERE id=?",
+                (status, result or current["contact_result"], custom or current["contact_result_custom"],
+                 note or current["contact_note"], _now(), user_id, found["id"]),
+            )
+            counts["updated"] += 1
+    return counts
 
+
+# ---------------------------------------------------------------- tasks
 
 def get_task(task_id: str) -> dict[str, Any]:
-    rows = _db("GET", "tasks", query={"id": f"eq.{task_id}", "select": "*", "limit": "1"})
-    if not rows:
-        raise CRMError("采集任务不存在。", 404)
-    return rows[0]
+    init_database()
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM waimao.tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise CRMError("任务不存在。", 404)
+    return row
 
 
 def list_tasks() -> list[dict[str, Any]]:
-    return _db("GET", "tasks", query={"select": "*", "order": "created_at.desc", "limit": "200"}) or []
-
-
-def _present_task_run(row: dict[str, Any]) -> dict[str, Any]:
-    result = dict(row)
-    raw_queries = result.get("search_queries", "[]")
-    if isinstance(raw_queries, str):
-        try:
-            parsed = json.loads(raw_queries)
-        except (TypeError, ValueError):
-            parsed = []
-        result["search_queries"] = parsed if isinstance(parsed, list) else []
-    return result
-
-
-def list_task_runs(task_id: str) -> list[dict[str, Any]]:
-    get_task(task_id)
-    rows = _db("GET", "task_runs", query={
-        "task_id": f"eq.{task_id}", "select": "*", "order": "created_at.desc", "limit": "100",
-    }) or []
-    return [_present_task_run(row) for row in rows]
-
-
-def _create_task_run(task: dict[str, Any]) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).isoformat()
-    rows = _db("POST", "task_runs", body={
-        "id": str(uuid.uuid4()), "task_id": task["id"], "keyword": task["keyword"],
-        "target_count": int(task["target_count"]), "status": "queued", "search_queries": "[]",
-        "search_results": 0, "pages_fetched": 0, "qualified_count": 0, "inserted_count": 0,
-        "contactable_count": 0, "existing_count": 0,
-        "model": "", "created_at": now, "updated_at": now,
-    }, prefer_return=True)
-    if not rows:
-        raise CRMError("无法创建任务运行记录。", 500)
-    return _present_task_run(rows[0])
-
-
-def _update_task_run(run_id: str, **fields: Any) -> dict[str, Any] | None:
-    if "search_queries" in fields and not isinstance(fields["search_queries"], str):
-        fields["search_queries"] = json.dumps(fields["search_queries"], ensure_ascii=False)
-    rows = _db("PATCH", "task_runs", query={"id": f"eq.{run_id}", "select": "*"}, body=fields,
-                prefer_return=True)
-    return _present_task_run(rows[0]) if rows else None
-
-
-def list_staff() -> list[dict[str, Any]]:
-    rows = _db("GET", "profiles", query={
-        "select": "user_id,username,role,active,created_at", "role": "eq.employee",
-        "order": "created_at.desc", "limit": "500",
-    }) or []
-    return [{"id": row["user_id"], "username": row["username"], "role": row["role"],
-             "active": bool(row.get("active", True)), "created_at": row.get("created_at")} for row in rows]
+    init_database()
+    with db.connect() as conn:
+        return conn.execute("SELECT * FROM waimao.tasks ORDER BY created_at DESC").fetchall()
 
 
 def create_task(data: dict[str, Any], user_id: str) -> dict[str, Any]:
+    init_database()
+    name = str(data.get("name") or data.get("keyword") or "线索采集").strip()[:160]
     keyword = str(data.get("keyword", "")).strip()[:100]
     if not keyword:
-        raise CRMError("请填写采集关键词。")
-    try:
-        target = int(data.get("target_count", 10))
-    except (TypeError, ValueError) as exc:
-        raise CRMError("目标数量必须是 1 到 100 的整数。") from exc
-    if target < 1 or target > 100:
-        raise CRMError("目标数量必须是 1 到 100。")
-    return _db("POST", "tasks", body={
-        "name": str(data.get("name") or keyword)[:160], "keyword": keyword,
-        "target_count": target, "created_by": user_id,
-    }, prefer_return=True)[0]
+        raise CRMError("请输入采集关键词。")
+    daily = _as_int(data.get("daily_target"), 0)
+    auto = _as_bool(data.get("auto_run", 0))
+    target = daily if auto and daily else (_as_int(data.get("target_count"), 0) or 100)
+    if target < 1:
+        raise CRMError("目标数量必须大于 0。")
+    if target > 5000:
+        raise CRMError("单个任务目标不能超过 5000 条。")
+    now = _now()
+    task = {
+        "id": str(uuid.uuid4()), "name": name, "keyword": keyword,
+        "region": str(data.get("region") or "全国").strip()[:50],
+        "target_count": target, "daily_target": daily, "auto_run": int(auto),
+        "status": "draft", "created_by": user_id, "created_at": now, "updated_at": now,
+    }
+    with db.connect() as conn:
+        columns = ",".join(task)
+        marks = ",".join("?" for _ in task)
+        conn.execute(f"INSERT INTO waimao.tasks({columns}) VALUES({marks})", list(task.values()))
+    return get_task(task["id"])
 
 
 def update_task(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
-    current = get_task(task_id)
-    if current["status"] in {"queued", "running"}:
-        raise CRMError("任务运行中不能编辑。")
-    body: dict[str, Any] = {}
-    for key, limit in (("name", 160), ("keyword", 100)):
+    task = get_task(task_id)
+    if task["status"] in {"queued", "running"}:
+        raise CRMError("排队中或运行中的任务不能编辑。")
+    patch: dict[str, Any] = {}
+    for key in ("name", "keyword", "region"):
         if key in data:
-            body[key] = str(data[key]).strip()[:limit]
+            value = str(data[key] or "").strip()
+            if key == "keyword" and not value:
+                raise CRMError("请输入采集关键词。")
+            patch[key] = value[:200 if key == "keyword" else 160]
     if "target_count" in data:
-        try:
-            body["target_count"] = int(data["target_count"])
-        except (ValueError, TypeError) as exc:
-            raise CRMError("目标数量必须是 1 到 100 的整数。") from exc
-        if not 1 <= body["target_count"] <= 100:
-            raise CRMError("目标数量必须是 1 到 100。")
-    if not body:
-        raise CRMError("没有可更新的字段。")
-    rows = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "select": "*"}, body=body, prefer_return=True)
-    return rows[0]
+        target = _as_int(data["target_count"], 0)
+        if not 1 <= target <= 5000:
+            raise CRMError("目标数量必须在 1 到 5000 之间。")
+        patch["target_count"] = target
+    if "daily_target" in data:
+        daily = _as_int(data["daily_target"], 0)
+        if daily < 0 or daily > 5000:
+            raise CRMError("每日目标不能超过 5000 条。")
+        patch["daily_target"] = daily
+    if "auto_run" in data:
+        patch["auto_run"] = int(_as_bool(data["auto_run"]))
+    if patch.get("auto_run") and patch.get("daily_target"):
+        patch["target_count"] = patch["daily_target"]
+    if not patch:
+        return task
+    _patch_task(task_id, patch)
+    return get_task(task_id)
 
 
 def delete_task(task_id: str) -> None:
-    current = get_task(task_id)
-    if current["status"] in {"queued", "running"}:
-        raise CRMError("请先取消运行中的任务。")
-    _db("DELETE", "tasks", query={"id": f"eq.{task_id}"})
+    task = get_task(task_id)
+    if task["status"] in {"queued", "running"}:
+        raise CRMError("排队中或运行中的任务不能删除。")
+    with db.connect() as conn:
+        conn.execute("UPDATE waimao.leads SET task_id=NULL WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM waimao.task_runs WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM waimao.tasks WHERE id=?", (task_id,))
 
 
-def recover_interrupted_tasks() -> None:
-    _db("PATCH", "tasks", query={"status": "eq.running"}, body={
-        "status": "queued", "error_message": "服务重启，任务已重新排队。", "finished_at": None,
-    })
-    interrupted = _db("GET", "task_runs", query={
-        "status": "eq.running", "select": "id", "limit": "500",
-    }) or []
-    for run in interrupted:
-        _update_task_run(run["id"], status="queued", started_at=None,
-                         error_message="服务重启，运行记录已重新排队。")
+def _patch_task(task_id: str, patch: dict[str, Any]) -> None:
+    patch["updated_at"] = _now()
+    with db.connect() as conn:
+        conn.execute(
+            f"UPDATE waimao.tasks SET {','.join(k + '=?' for k in patch)} WHERE id=?",
+            [*patch.values(), task_id],
+        )
+
+
+def _create_run(task: dict[str, Any], target: int) -> dict[str, Any]:
+    run = {
+        "id": str(uuid.uuid4()), "task_id": task["id"], "keyword": task["keyword"],
+        "region": task["region"], "target_count": target, "status": "queued",
+        "created_at": _now(), "updated_at": _now(),
+    }
+    with db.connect() as conn:
+        columns = ",".join(run)
+        marks = ",".join("?" for _ in run)
+        conn.execute(f"INSERT INTO waimao.task_runs({columns}) VALUES({marks})", list(run.values()))
+    return run
+
+
+def list_task_runs(task_id: str) -> list[dict[str, Any]]:
+    init_database()
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT * FROM waimao.task_runs WHERE task_id=? ORDER BY created_at DESC", (task_id,)
+        ).fetchall()
+
+
+def _update_run(run_id: str, **fields: Any) -> None:
+    fields["updated_at"] = _now()
+    with db.connect() as conn:
+        conn.execute(
+            f"UPDATE waimao.task_runs SET {','.join(k + '=?' for k in fields)} WHERE id=?",
+            [*fields.values(), run_id],
+        )
 
 
 def start_task(task_id: str) -> dict[str, Any]:
-    current = get_task(task_id)
-    if current["status"] in {"queued", "running"}:
-        return current
-    _create_task_run(current)
-    rows = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "select": "*"}, body={
-        "status": "queued", "progress_count": 0, "error_message": None,
-        "started_at": None, "finished_at": None,
-    }, prefer_return=True)
-    return rows[0]
+    task = get_task(task_id)
+    if task["status"] in {"queued", "running"}:
+        return task
+    _create_run(task, _as_int(task["target_count"], 100))
+    _patch_task(task_id, {
+        "status": "queued", "progress_count": 0, "candidate_count": 0, "qualified_count": 0,
+        "contactable_count": 0, "duplicate_count": 0, "error_message": None,
+        "started_at": None, "finished_at": None, "last_attempt_at": _now(),
+    })
+    return get_task(task_id)
 
 
 def cancel_task(task_id: str) -> dict[str, Any]:
-    current = get_task(task_id)
-    if current["status"] not in {"queued", "running"}:
-        return current
-    rows = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "select": "*"}, body={
-        "status": "cancelled", "finished_at": datetime.now(timezone.utc).isoformat(),
-    }, prefer_return=True)
-    for run in list_task_runs(task_id):
-        if run["status"] in {"queued", "running"}:
-            _update_task_run(run["id"], status="cancelled", finished_at=datetime.now(timezone.utc).isoformat(),
-                             error_message="任务被手动取消。")
-    return rows[0]
+    task = get_task(task_id)
+    if task["status"] in {"completed", "failed", "cancelled"}:
+        return task
+    _patch_task(task_id, {"status": "cancelled", "finished_at": _now()})
+    return get_task(task_id)
 
 
-def create_staff(username: str, password: str) -> dict[str, Any]:
-    username, password = _normalize_username(username), password.strip()
-    if not username or any(char.isspace() for char in username) or len(password) < 6:
-        raise CRMError("请提供有效账号和至少 6 位初始密码。")
-    if _database_mode() == "local":
-        user_id = str(uuid.uuid4())
-        now = datetime.now(timezone.utc).isoformat()
-        try:
-            with _connect_local() as db:
-                profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)").fetchall()}
-                profile = {
-                    "user_id": user_id, "username": username, "role": "employee",
-                    "password_hash": _password_hash(password), "active": 1,
-                    "created_at": now, "updated_at": now,
-                }
-                if "email" in profile_columns:
-                    profile["email"] = f"{user_id}@legacy.invalid"
-                db.execute(
-                    f"INSERT INTO profiles({','.join(profile)}) VALUES({','.join('?' for _ in profile)})",
-                    list(profile.values()),
-                )
-        except sqlite3.IntegrityError as exc:
-            raise CRMError("该账号已存在。", 409) from exc
-        return {"id": user_id, "username": username, "role": "employee"}
-    user_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        rows = _db("POST", "profiles", body={
-            "user_id": user_id, "username": username, "role": "employee",
-            "password_hash": _password_hash(password), "active": True,
-            "created_at": now, "updated_at": now,
-        }, prefer_return=True)
-    except CRMError as exc:
-        if exc.status in {409, 422}:
-            raise CRMError("该账号已存在。", 409) from exc
-        raise
-    return {"id": (rows[0].get("user_id") if rows else user_id), "username": username,
-            "role": "employee", "active": True}
+def count_run_leads(task_id: str, since: str) -> int:
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE task_id=? AND collected_at>=?",
+            (task_id, since),
+        ).fetchone()["n"]
 
 
-def _get_staff_profile(user_id: str) -> dict[str, Any]:
-    rows = _db("GET", "profiles", query={
-        "select": "user_id,username,role,active", "user_id": f"eq.{user_id}", "limit": "1",
-    }) or []
-    if not rows:
-        raise CRMError("员工账号不存在。", 404)
-    if rows[0].get("role") != "employee":
-        raise CRMError("不能操作管理员账号。", 403)
-    return rows[0]
+def count_today_leads(task_id: str) -> int:
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE task_id=? AND collected_at>=?",
+            (task_id, _today_start_utc()),
+        ).fetchone()["n"]
 
 
-def update_staff(user_id: str, *, active: bool | None = None, password: str | None = None) -> dict[str, Any]:
-    profile = _get_staff_profile(user_id)
-    body: dict[str, Any] = {}
-    if active is not None:
-        body["active"] = bool(active)
-    if password is not None:
-        password = password.strip()
-        if len(password) < 6:
-            raise CRMError("密码至少 6 位。")
-        body["password_hash"] = _password_hash(password)
-    if not body:
-        raise CRMError("没有可更新的字段。")
-    body["updated_at"] = datetime.now(timezone.utc).isoformat()
-    _db("PATCH", "profiles", query={"user_id": f"eq.{user_id}"}, body=body)
-    if active is False or password is not None:
-        _delete_sessions_for_user(user_id)
-    return {**profile, **({"active": bool(active)} if active is not None else {}),
-            "password_changed": password is not None}
+def seen_domains(limit: int = 100000) -> set[str]:
+    init_database()
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT domain FROM waimao.seen_domains ORDER BY last_seen DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return {row["domain"] for row in rows}
 
 
-def delete_staff(user_id: str) -> None:
-    _get_staff_profile(user_id)
-    _db("PATCH", "tasks", query={"created_by": f"eq.{user_id}"}, body={"created_by": None})
-    _db("PATCH", "leads", query={"updated_by": f"eq.{user_id}"}, body={"updated_by": None})
-    _delete_sessions_for_user(user_id)
-    _db("DELETE", "profiles", query={"user_id": f"eq.{user_id}"})
+def record_seen(domains: list[str]) -> None:
+    if not domains:
+        return
+    now = _now()
+    with db.connect() as conn:
+        for domain in dict.fromkeys(domains):
+            if not domain:
+                continue
+            conn.execute(
+                "INSERT INTO waimao.seen_domains(domain,first_seen,last_seen,attempts) VALUES(?,?,?,1) "
+                "ON CONFLICT (domain) DO UPDATE SET last_seen=?, attempts=seen_domains.attempts+1",
+                (domain, now, now, now),
+            )
 
 
-def _save_task_leads(task_id: str, payload: list[dict[str, Any]]) -> tuple[int, int]:
-    """保存采集结果，并返回（新增数量，已存在数量）。"""
-    if not payload:
-        return 0, 0
+# ---------------------------------------------------------------- query frontier
 
-    # 同一轮可能返回同域名结果，保留最后一条，避免批量 upsert 的冲突行为不一致。
-    by_domain = {item["website_domain"]: item for item in payload}
-    existing_by_domain: dict[str, dict[str, Any]] = {}
-    for item in by_domain.values():
-        existing = _db("GET", "leads", query={
-            "website_domain": f"eq.{item['website_domain']}",
-            "select": "id,website_domain,business_email,phone,task_id", "limit": "1",
-        }) or []
-        if existing:
-            existing_by_domain[item["website_domain"]] = existing[0]
+def pending_queries(keyword: str, region: str, limit: int) -> list[str]:
+    """按“关键词+地区”共享查询前沿，同关键词的多次任务不会重复搜索。"""
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT query FROM waimao.crawl_queries WHERE keyword=? AND region=? AND status='pending' "
+            "ORDER BY created_at LIMIT ?", (keyword, region, limit),
+        ).fetchall()
+    return [row["query"] for row in rows]
 
-    new_payload: list[dict[str, Any]] = []
-    existing_count = 0
-    for domain, item in by_domain.items():
-        existing = existing_by_domain.get(domain)
-        if not existing:
-            new_payload.append(item)
-            continue
-        existing_count += 1
 
-        update = dict(item)
-        update.pop("id", None)
-        update.pop("task_id", None)
-        if not update["business_email"]:
-            update["business_email"] = existing.get("business_email", "")
-        if not update["phone"]:
-            update["phone"] = existing.get("phone", "")
-        _db("PATCH", "leads", query={"id": f"eq.{existing['id']}"}, body=update)
+def all_queries(limit: int = 500) -> list[str]:
+    """全局已用查询，用于让 AI 避免生成重复查询。"""
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT query FROM waimao.crawl_queries ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [row["query"] for row in rows]
 
-    if not new_payload:
-        return 0, existing_count
-    inserted = _db("POST", "leads", query={"on_conflict": "website_domain"}, body=new_payload,
-                   resolution="ignore-duplicates") or []
-    return len(inserted), existing_count
 
+def add_queries(keyword: str, region: str, queries: list[str], origin: str, task_id: str = "") -> int:
+    now = _now()
+    added = 0
+    with db.connect() as conn:
+        for query in dict.fromkeys(query.strip() for query in queries if query.strip()):
+            result = conn.execute(
+                "INSERT INTO waimao.crawl_queries(id,task_id,keyword,region,query,origin,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT (query) DO NOTHING",
+                (str(uuid.uuid4()), task_id, keyword, region, query, origin, now),
+            )
+            added += max(0, result.rowcount)
+    return added
+
+
+def record_query_results(used: list[str], yields: dict[str, int]) -> None:
+    now = _now()
+    with db.connect() as conn:
+        for query in used:
+            conn.execute(
+                "UPDATE waimao.crawl_queries SET uses=uses+1, leads_found=leads_found+?, "
+                "status='used', last_used_at=? WHERE query=?",
+                (int(yields.get(query, 0)), now, query),
+            )
+        conn.execute(
+            "UPDATE waimao.crawl_queries SET status='exhausted' "
+            "WHERE status='used' AND uses>=2 AND leads_found=0"
+        )
+
+
+def query_summary(keyword: str, region: str) -> dict[str, int]:
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM waimao.crawl_queries WHERE keyword=? AND region=? GROUP BY status",
+            (keyword, region),
+        ).fetchall()
+    summary = {"pending": 0, "used": 0, "exhausted": 0}
+    summary.update({row["status"]: row["n"] for row in rows})
+    return summary
+
+
+# ---------------------------------------------------------------- stats & staff
 
 def dashboard_stats() -> dict[str, Any]:
-    leads = _db("GET", "leads", query={"select": "status,result,reason", "limit": "10000"}) or []
-    count = lambda pred: sum(1 for row in leads if pred(row))
-    reasons = {reason: count(lambda row, reason=reason: row.get("reason") == reason)
-               for reason in ("空号", "无人接听", "号码错误", "没意向", "进一步跟进")}
+    init_database()
+    with db.connect() as conn:
+        total = conn.execute("SELECT COUNT(*) AS n FROM waimao.leads").fetchone()["n"]
+        pending = conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE contact_status='待联系'"
+        ).fetchone()["n"]
+        interested = conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE contact_result='有需求'"
+        ).fetchone()["n"]
+        invalid = conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE contact_result='号码无效'"
+        ).fetchone()["n"]
+        rows = conn.execute(
+            "SELECT discovery_channel AS channel, COUNT(*) AS n FROM waimao.leads GROUP BY discovery_channel"
+        ).fetchall()
     return {
-        "total": len(leads), "pending": count(lambda r: r.get("status") == "待联系"),
-        "contacted": count(lambda r: r.get("status") == "已联系"),
-        "valid": count(lambda r: r.get("result") == "有效"),
-        "invalid": count(lambda r: r.get("result") == "无效"), "reasons": reasons,
+        "total": total, "pending": pending, "contacted": total - pending,
+        "interested": interested, "invalid_phone": invalid,
+        "channels": {row["channel"] or "未记录": row["n"] for row in rows},
     }
 
 
+def list_staff() -> list[dict[str, Any]]:
+    init_database()
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT user_id AS id,username,role,active,created_at FROM waimao.profiles ORDER BY created_at"
+        ).fetchall()
+
+
+def create_staff(username: str, password: str) -> dict[str, Any]:
+    username = username.strip().lower()
+    if len(username) < 2 or len(password) < 6:
+        raise CRMError("账号至少 2 位，密码至少 6 位。")
+    now, user_id = _now(), str(uuid.uuid4())
+    with db.connect() as conn:
+        exists = conn.execute("SELECT 1 FROM waimao.profiles WHERE username=?", (username,)).fetchone()
+        if exists:
+            raise CRMError("账号已存在。")
+        conn.execute(
+            "INSERT INTO waimao.profiles(user_id,username,role,password_hash,active,created_at,updated_at) "
+            "VALUES(?,?,'employee',?,1,?,?)",
+            (user_id, username, _password_hash(password), now, now),
+        )
+    return {"id": user_id, "username": username, "role": "employee", "active": 1, "created_at": now}
+
+
+def update_staff(user_id: str, *, active: bool | None = None, password: str | None = None) -> dict[str, Any]:
+    fields: dict[str, Any] = {"updated_at": _now()}
+    if active is not None:
+        fields["active"] = int(bool(active))
+    if password is not None:
+        if len(password) < 6:
+            raise CRMError("密码至少 6 位。")
+        fields["password_hash"] = _password_hash(password)
+    with db.connect() as conn:
+        result = conn.execute(
+            f"UPDATE waimao.profiles SET {','.join(k + '=?' for k in fields)} "
+            "WHERE user_id=? AND role='employee'",
+            [*fields.values(), user_id],
+        )
+        if result.rowcount == 0:
+            raise CRMError("员工账号不存在。", 404)
+        if active is False or password is not None:
+            conn.execute("DELETE FROM waimao.sessions WHERE user_id=?", (user_id,))
+    return next((row for row in list_staff() if row["id"] == user_id), {})
+
+
+def delete_staff(user_id: str) -> None:
+    with db.connect() as conn:
+        result = conn.execute(
+            "DELETE FROM waimao.profiles WHERE user_id=? AND role='employee'", (user_id,)
+        )
+        if result.rowcount == 0:
+            raise CRMError("员工账号不存在。", 404)
+
+
+def recover_interrupted_tasks() -> None:
+    init_database()
+    now = _now()
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE waimao.tasks SET status='failed', error_message='服务重启时任务中断，请重新启动。', "
+            "finished_at=?, updated_at=? WHERE status IN ('queued','running')", (now, now),
+        )
+        conn.execute(
+            "UPDATE waimao.task_runs SET status='failed', error_message='服务重启时任务中断。', "
+            "finished_at=?, updated_at=? WHERE status IN ('queued','running')", (now, now),
+        )
+
+
+# ---------------------------------------------------------------- worker
+
+def _friendly_error(exc: Exception) -> str:
+    text = str(exc)
+    lowered = text.lower()
+    if "insufficient" in lowered or "balance" in lowered or "余额" in text:
+        return f"外部账户余额不足，任务已停止：{text[:200]}"
+    if "401" in text or "unauthorized" in lowered or "invalid api key" in lowered:
+        return f"外部服务鉴权失败，请检查 Key 配置：{text[:200]}"
+    if "429" in text or "rate limit" in lowered or "限流" in text:
+        return f"外部服务限流，任务已暂停：{text[:200]}"
+    return text[:500]
+
+
 class TaskWorker:
-    def __init__(self, poll_seconds: float = 4) -> None:
+    def __init__(self, poll_seconds: float = 1.0) -> None:
         self.poll_seconds = poll_seconds
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
-        self._active_task: str | None = None
+        self.lock = threading.Lock()
+        self._last_schedule_check = 0.0
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
-        self.thread = threading.Thread(target=self._run, name="waimao-task-worker", daemon=True)
+        self.thread = threading.Thread(target=self._run, name="waimao-worker", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:
         self.stop_event.set()
         if self.thread:
-            self.thread.join(timeout=2)
+            self.thread.join(timeout=5)
 
     def _run(self) -> None:
         while not self.stop_event.is_set():
             try:
-                queued = _db("GET", "tasks", query={"select": "*", "status": "eq.queued", "order": "created_at.asc", "limit": "1"}) or []
-                if queued:
-                    self._execute(queued[0])
+                self._schedule()
+                task = next((t for t in list_tasks() if t["status"] == "queued"), None)
+                if task:
+                    self._execute(task)
                 else:
                     self.stop_event.wait(self.poll_seconds)
             except Exception as exc:
-                print(f"CRM worker 暂时不可用：{str(exc)[:300]}")
+                print(f"采集任务异常：{type(exc).__name__}: {str(exc)[:250]}", flush=True)
                 self.stop_event.wait(self.poll_seconds)
 
-    def _execute(self, task: dict[str, Any]) -> None:
-        task_id = task["id"]
-        runs = _db("GET", "task_runs", query={
-            "task_id": f"eq.{task_id}", "status": "eq.queued", "select": "*",
-            "order": "created_at.desc", "limit": "1",
-        }) or []
-        run = _present_task_run(runs[0]) if runs else _create_task_run(task)
-        run_id = run["id"]
-        claimed = _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.queued", "select": "id"}, body={
-            "status": "running", "started_at": datetime.now(timezone.utc).isoformat(), "error_message": None,
-        }, prefer_return=True)
-        if not claimed:
+    def _schedule(self) -> None:
+        now = time.time()
+        if now - self._last_schedule_check < 30:
             return
-        run_started_at = datetime.now(timezone.utc).isoformat()
-        _update_task_run(run_id, status="running", started_at=run_started_at, finished_at=None,
-                         error_message=None)
-        self._active_task = task_id
-        run_task = {
-            **task, "run_id": run_id, "keyword": run["keyword"],
-            "target_count": int(run["target_count"]),
-        }
-        collector_mode = os.getenv("LOCAL_AGENT_MODE", "mock" if _database_mode() == "local" else "live").strip().lower()
-        retry_delay = max(0.01, float(os.getenv("CRM_TASK_RETRY_DELAY", str(self.poll_seconds))))
-        inserted_total = 0
-        round_index = 0
-        queries: list[str] = []
-        model = ""
-        stats = {"search_results": 0, "pages_fetched": 0, "qualified": 0,
-                 "contactable": 0, "existing": 0}
-        max_empty_rounds = max(1, int(os.getenv("CRM_MAX_EMPTY_ROUNDS", "3")))
-        empty_rounds = 0
-        last_error = ""
-        try:
-            while not self.stop_event.is_set():
-                if self._cancelled(task_id, run_id):
-                    _db("PATCH", "task_runs", query={"id": f"eq.{run_id}", "status": "eq.running"}, body={
-                        "status": "cancelled", "inserted_count": inserted_total,
-                        "contactable_count": stats["contactable"], "existing_count": stats["existing"],
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                        "error_message": "任务被手动取消。",
-                    })
-                    return
-                if inserted_total >= run_task["target_count"]:
-                    self._finish(task_id, "completed", error_message=None)
-                    _update_task_run(run_id, status="completed", inserted_count=inserted_total,
-                                     contactable_count=stats["contactable"], existing_count=stats["existing"],
-                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
-                    return
-
-                round_index += 1
-                remaining = max(1, run_task["target_count"] - inserted_total)
-                round_task = {**run_task, "target_count": remaining}
+        self._last_schedule_check = now
+        today = _today()
+        cooldown = max(1, _as_int(os.getenv("CRM_AUTO_RETRY_MINUTES"), 30)) * 60
+        for task in list_tasks():
+            if not task.get("auto_run") or not task.get("daily_target"):
+                continue
+            if task["status"] in {"queued", "running"} or task.get("last_run_date") == today:
+                continue
+            last_attempt = task.get("last_attempt_at")
+            if last_attempt:
                 try:
-                    if collector_mode == "mock":
-                        leads, round_model = self._mock_leads(round_task, round_index), "LOCAL_MOCK_FIXTURE"
-                        round_queries: list[str] = []
-                        round_stats = {"search_results": len(leads), "pages_fetched": len(leads),
-                                       "qualified": len(leads), "contactable": len(leads)}
-                    else:
-                        # 把轮次加入地区提示，让搜索服务获得新的查询上下文，避免每轮重复同一批结果。
-                        round_region = f"第{round_index}轮补充搜索"
-                        leads, round_queries, round_model, round_stats = run_ai_lead_agent_detailed(
-                            run_task["keyword"], round_region, remaining
-                        )
-                    if self._cancelled(task_id, run_id):
-                        return
-                    model = round_model or model
-                    for query in round_queries:
-                        if query not in queries:
-                            queries.append(query)
-                    for key in ("search_results", "pages_fetched", "qualified"):
-                        stats[key] += int(round_stats.get(key, 0))
-                    stats["contactable"] += int(round_stats.get("contactable", len(leads)))
-                    inserted_round = 0
-                    existing_round = 0
-                    last_error = ""
-                    _update_task_run(run_id, search_queries=queries, model=model,
-                                     search_results=stats["search_results"],
-                                     pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
-                                     existing_count=stats["existing"], inserted_count=inserted_total)
-                    for offset in range(0, len(leads), 20):
-                        if self._cancelled(task_id, run_id):
-                            return
-                        payload = []
-                        for lead in leads[offset:offset + 20]:
-                            domain = normalized_domain(lead.website)
-                            if not domain:
-                                continue
-                            payload.append({
-                                "id": str(uuid.uuid4()), "task_id": task_id,
-                                "company_name": lead.company[:180], "website": lead.website[:500],
-                                "website_domain": domain, "business_email": lead.public_business_email[:254],
-                                "phone": lead.public_business_phone[:80],
-                                "summary": (lead.evidence or lead.score_reason)[:4000],
-                                "source_url": lead.source_url[:1000], "industry": lead.industry[:180],
-                                "collected_at": lead.collected_at,
-                            })
-                        if not payload:
-                            continue
-                        inserted_count, existing_count = _save_task_leads(task_id, payload)
-                        inserted_total += inserted_count
-                        inserted_round += inserted_count
-                        existing_round += existing_count
-                        stats["existing"] += existing_count
-                        _update_task_run(run_id, search_queries=queries, model=model,
-                                         search_results=stats["search_results"],
-                                         pages_fetched=stats["pages_fetched"], qualified_count=stats["qualified"],
-                                         contactable_count=stats["contactable"], existing_count=stats["existing"],
-                                         inserted_count=inserted_total)
-                        _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
-                            "progress_count": inserted_total, "error_message": None,
-                        })
-                        if inserted_total >= run_task["target_count"]:
-                            break
-                    if inserted_round == 0:
-                        empty_rounds += 1
-                        last_error = (
-                            f"本轮新增入库 0 条：搜索结果 {round_stats.get('search_results', 0)} 条，"
-                            f"成功读取网页 {round_stats.get('pages_fetched', 0)} 个，"
-                            f"AI 符合条件 {round_stats.get('qualified', 0)} 条，"
-                            f"可入库 {round_stats.get('contactable', len(leads))} 条，"
-                            f"已存在 {existing_round} 条。"
-                        )
-                    else:
-                        empty_rounds = 0
-                except Exception as exc:
-                    last_error = f"第 {round_index} 轮采集失败：{str(exc)[:700]}"
-                    if self._cancelled(task_id, run_id):
-                        return
-                    if _is_permanent_provider_error(exc):
-                        message = "AI 服务账户余额不足，请充值或切换可用账户后重新运行。"
-                        finished_at = datetime.now(timezone.utc).isoformat()
-                        _db("PATCH", "tasks", query={
-                            "id": f"eq.{task_id}", "status": "eq.running",
-                        }, body={
-                            "status": "failed", "finished_at": finished_at,
-                            "progress_count": inserted_total, "error_message": message,
-                        })
-                        _db("PATCH", "task_runs", query={
-                            "id": f"eq.{run_id}", "status": "eq.running",
-                        }, body={
-                            "status": "failed", "finished_at": finished_at,
-                            "contactable_count": stats["contactable"], "existing_count": stats["existing"],
-                            "inserted_count": inserted_total, "error_message": message,
-                        })
-                        print(f"CRM task run {run_id} failed: {message}")
-                        return
-                    print(f"CRM task run {run_id} retrying: {last_error[:300]}")
+                    elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last_attempt)).total_seconds()
+                    if elapsed < cooldown:
+                        continue
+                except ValueError:
+                    pass
+            done = count_today_leads(task["id"])
+            if done >= int(task["daily_target"]):
+                _patch_task(task["id"], {"last_run_date": today})
+                continue
+            remaining = int(task["daily_target"]) - done
+            _patch_task(task["id"], {
+                "status": "queued", "target_count": remaining, "progress_count": 0,
+                "candidate_count": 0, "qualified_count": 0, "contactable_count": 0,
+                "duplicate_count": 0, "error_message": None, "started_at": None,
+                "finished_at": None, "last_attempt_at": _now(),
+            })
 
-                if inserted_total >= run_task["target_count"]:
-                    self._finish(task_id, "completed", progress_count=inserted_total, error_message=None)
-                    _update_task_run(run_id, status="completed", search_queries=queries, model=model,
-                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
-                                     existing_count=stats["existing"], inserted_count=inserted_total,
-                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=None)
-                    print(f"CRM task run {run_id} completed: inserted={inserted_total} rounds={round_index}")
+    def execute_now(self, task_id: str) -> dict[str, Any]:
+        self._execute(get_task(task_id))
+        return get_task(task_id)
+
+    def _execute(self, task: dict[str, Any]) -> None:
+        if not self.lock.acquire(blocking=False):
+            return
+        started = _now()
+        runs = list_task_runs(task["id"])
+        run = runs[0] if runs and runs[0]["status"] in {"queued", "running"} else _create_run(
+            task, _as_int(task["target_count"], 100)
+        )
+        run_id = run["id"]
+        try:
+            _patch_task(task["id"], {"status": "running", "started_at": started, "error_message": None})
+            _update_run(run_id, status="running", started_at=started)
+            target = _as_int(run["target_count"], 100)
+            inserted = count_run_leads(task["id"], started)
+            duplicate_total = candidate_total = qualified_total = contactable_total = fetches_used = 0
+            max_rounds = max(1, _as_int(os.getenv("CRM_MAX_ROUNDS"), 12))
+            empty_limit = max(1, _as_int(os.getenv("CRM_MAX_EMPTY_ROUNDS"), 3))
+            fetch_budget = max(50, _as_int(os.getenv("CRM_MAX_FETCHES_PER_RUN"), 900))
+            queries_per_round = max(1, _as_int(os.getenv("CRM_QUERIES_PER_ROUND"), 6))
+            empty_rounds = 0
+            seen = seen_domains()
+            reasons: Counter[str] = Counter()
+            used_queries: list[str] = []
+            ai_budget = {
+                "calls": 0, "tokens": 0,
+                "limit": max(0, _as_int(os.getenv("AI_MAX_CALLS_PER_RUN"), 80)),
+            }
+            for _ in range(max_rounds):
+                if inserted >= target:
+                    break
+                if self.stop_event.is_set() or get_task(task["id"])["status"] == "cancelled":
+                    self._cancel(task["id"], run_id, inserted)
                     return
-                if empty_rounds >= max_empty_rounds:
-                    message = (
-                        f"连续 {empty_rounds} 轮没有新增线索，已停止继续搜索。"
-                        f"累计搜索结果 {stats['search_results']} 条，读取网页 {stats['pages_fetched']} 个，"
-                        f"AI 符合条件 {stats['qualified']} 条，可入库 {stats['contactable']} 条，"
-                        f"已存在 {stats['existing']} 条，新增入库 {inserted_total} 条。"
+                remaining = target - inserted
+                frontier = pending_queries(task["keyword"], task["region"], queries_per_round)
+                if len(frontier) < queries_per_round:
+                    used = all_queries()
+                    fresh = ai_plan_queries(
+                        task["keyword"], task["region"], used, queries_per_round * 2, ai_budget
                     )
-                    self._finish(task_id, "completed", progress_count=inserted_total, error_message=message)
-                    _update_task_run(run_id, status="completed", search_queries=queries, model=model,
-                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
-                                     existing_count=stats["existing"], inserted_count=inserted_total,
-                                     finished_at=datetime.now(timezone.utc).isoformat(), error_message=message)
-                    print(f"CRM task run {run_id} stopped after {empty_rounds} empty rounds")
-                    return
-                if last_error:
-                    _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body={
-                        "progress_count": inserted_total, "error_message": last_error,
-                    })
-                    _update_task_run(run_id, search_queries=queries, model=model,
-                                     search_results=stats["search_results"], pages_fetched=stats["pages_fetched"],
-                                     qualified_count=stats["qualified"], contactable_count=stats["contactable"],
-                                     existing_count=stats["existing"], inserted_count=inserted_total,
-                                     error_message=last_error)
-                self.stop_event.wait(retry_delay)
+                    origin = "ai"
+                    if not fresh:
+                        fresh = plan_queries(
+                            task["keyword"], task["region"], len(used), queries_per_round * 2, set(used)
+                        )
+                        origin = "template"
+                    add_queries(task["keyword"], task["region"], fresh, origin, task["id"])
+                    frontier = pending_queries(task["keyword"], task["region"], queries_per_round)
+                if not frontier:
+                    raise CRMError("没有可用的搜索查询，请检查关键词或 AI 配置。")
+                leads, stats = collect_for_queries(
+                    frontier, task["keyword"], task["region"], remaining,
+                    exclude_domains=seen, ai_budget=ai_budget,
+                )
+                fetches_used += _as_int(stats.get("pages_fetched"), 0)
+                used_queries.extend(stats.get("search_queries", []))
+                candidate_total += _as_int(stats.get("search_results"), 0)
+                qualified_total += _as_int(stats.get("qualified_count"), 0)
+                contactable_total += _as_int(stats.get("contactable_count"), 0)
+                reasons.update(stats.get("reject_reasons", {}) or {})
+                fetched = stats.get("fetched_domains", []) or []
+                seen.update(fetched)
+                record_seen(fetched)
+                record_query_results(frontier, stats.get("query_yields", {}))
+                added, duplicates = _save_task_leads(task["id"], leads)
+                inserted += added
+                duplicate_total += duplicates
+                _patch_task(task["id"], {
+                    "progress_count": inserted, "candidate_count": candidate_total,
+                    "qualified_count": qualified_total, "contactable_count": contactable_total,
+                    "duplicate_count": duplicate_total,
+                })
+                _update_run(
+                    run_id, search_queries=json.dumps(list(dict.fromkeys(used_queries)), ensure_ascii=False),
+                    model=stats.get("model", ""), search_results=candidate_total,
+                    pages_fetched=fetches_used, qualified_count=qualified_total,
+                    contactable_count=contactable_total, existing_count=duplicate_total,
+                    inserted_count=inserted, reject_reasons=json.dumps(dict(reasons), ensure_ascii=False),
+                    ai_calls=int(ai_budget.get("calls", 0)), ai_tokens=int(ai_budget.get("tokens", 0)),
+                )
+                if added == 0:
+                    empty_rounds += 1
+                    if empty_rounds >= empty_limit:
+                        break
+                else:
+                    empty_rounds = 0
+                if fetches_used >= fetch_budget:
+                    break
+            final = count_run_leads(task["id"], started)
+            status = "completed" if final >= target else "failed"
+            if status == "completed":
+                message = None
+            elif empty_rounds >= empty_limit:
+                message = (f"连续 {empty_limit} 轮没有新增线索；累计候选 {candidate_total}、"
+                           f"已存在 {duplicate_total} 条、新增入库 {final} 条。")
+            else:
+                message = f"本轮采集未达到目标：新增入库 {final}/{target} 条。"
+            patch = {"status": status, "progress_count": final, "finished_at": _now(), "error_message": message}
+            if status == "completed" and get_task(task["id"]).get("auto_run"):
+                if count_today_leads(task["id"]) >= int(task.get("daily_target") or 0):
+                    patch["last_run_date"] = _today()
+            _patch_task(task["id"], patch)
+            _update_run(run_id, status=status, inserted_count=final, existing_count=duplicate_total,
+                        finished_at=_now(), error_message=message)
+        except Exception as exc:
+            message = _friendly_error(exc)
+            _patch_task(task["id"], {"status": "failed", "finished_at": _now(), "error_message": message})
+            _update_run(run_id, status="failed", finished_at=_now(), error_message=message)
         finally:
-            self._active_task = None
+            self.lock.release()
 
-    @staticmethod
-    def _mock_leads(task: dict[str, Any], round_index: int = 1) -> list[Any]:
-        from lead_agent import Lead
-
-        run_suffix = str(task.get("run_id", "")).replace("-", "")[:12].lower()
-        slug = re.sub(
-            r"[^a-z0-9]+", "-", f"{task['id']}{run_suffix}".replace("-", "")[:24].lower()
-        ).strip("-")
-        industry = task["keyword"]
-        now = datetime.now(timezone.utc).isoformat()
-        leads = []
-        start = (round_index - 1) * int(task["target_count"]) + 1
-        for index in range(start, start + int(task["target_count"])):
-            host = f"{slug}-{index}.example"
-            leads.append(Lead(
-                company=f"本地模拟企业 {index:02d}", website=f"https://{host}",
-                location="", industry=industry,
-                public_business_email=f"sales@{host}", public_business_phone=f"+1000000{index:04d}",
-                score=0, score_reason="本地 mock 数据，仅用于流程验证，不是公网企业信息",
-                evidence=f"本地模拟数据：关键词 {industry}。",
-                source_url=f"https://{host}/about", contact_source_url=f"https://{host}/contact",
-                collected_at=now,
-            ))
-        return leads
-
-    def _cancelled(self, task_id: str, run_id: str) -> bool:
-        tasks = _db("GET", "tasks", query={"id": f"eq.{task_id}", "select": "status", "limit": "1"}) or []
-        runs = _db("GET", "task_runs", query={"id": f"eq.{run_id}", "select": "status", "limit": "1"}) or []
-        return (not tasks or tasks[0].get("status") != "running"
-                or not runs or runs[0].get("status") != "running")
-
-    @staticmethod
-    def _finish(task_id: str, status: str, **fields: Any) -> None:
-        body = {"status": status, "finished_at": datetime.now(timezone.utc).isoformat(), **fields}
-        _db("PATCH", "tasks", query={"id": f"eq.{task_id}", "status": "eq.running"}, body=body)
+    def _cancel(self, task_id: str, run_id: str, inserted: int) -> None:
+        _patch_task(task_id, {"status": "cancelled", "finished_at": _now()})
+        _update_run(run_id, status="cancelled", inserted_count=inserted, finished_at=_now())
 
 
-def _is_permanent_provider_error(error: Exception) -> bool:
-    message = str(error).casefold()
-    return "insufficient account balance" in message or "insufficient_quota" in message
+def _save_task_leads(task_id: str, leads: list[Lead]) -> tuple[int, int]:
+    inserted = duplicates = 0
+    if not leads:
+        return 0, 0
+    with db.connect() as conn:
+        for lead in leads:
+            payload = _lead_payload(lead.to_dict(), task_id)
+            if _find_duplicate(conn, payload):
+                duplicates += 1
+                continue
+            columns = ",".join(payload)
+            marks = ",".join("?" for _ in payload)
+            conn.execute(f"INSERT INTO waimao.leads({columns}) VALUES({marks})", list(payload.values()))
+            inserted += 1
+    return inserted, duplicates
 
 
 worker = TaskWorker()

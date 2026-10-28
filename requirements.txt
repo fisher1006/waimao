@@ -1,2 +1,2 @@
 requests>=2.32,<3
-litellm>=1.106,<1.107
+psycopg[binary]>=3.2,<4

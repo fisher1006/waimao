@@ -1,40 +1,81 @@
-# 公开企业线索 Demo
+# 外贸线索采集与 CRM
 
-一个本地运行的小型 AI 辅助 B2B 线索采集 demo：AI 规划搜索词、评估公开网页中的产品/出口信号，程序通过公开网页搜索和网页抓取发现企业，提取公司公开业务邮箱/电话，并保存来源证据到 Excel。
+公司内部使用的公开信息线索系统：持续从公开网页发现中国外贸/进出口企业，提取企业名称和公开业务电话，做相关性判断、同行排除、电话格式校验和去重，存入 Supabase，供电销团队查看、导出和回填。
 
-## 启动
+线上部署在 Railway，数据库使用 Supabase Postgres（`waimao` schema），GitHub push 自动部署。
 
-需要 Python 3.11+。本 demo 不读取现有 Excel 名单。
+## 架构
 
-1. 安装 Python 依赖：`python3 -m pip install -r requirements.txt`
-2. 复制 `.env.example` 为 `.env`。本地 CRM 默认用 SQLite (`./data/waimao.sqlite3`)；首次运行会创建本地管理员。
-3. 本地端到端流程验证默认用 `LOCAL_AGENT_MODE=mock`，无需搜索 Key 或 AI Key。mock 生成的 `.example` 线索是测试数据，不是公网公司。
-4. 启动：`PORT=8767 python3 app.py`，浏览器打开 `http://127.0.0.1:8767`。默认本地管理员账号为 `admin@example.com` / `ChangeMe123!`，首次登录前请在 `.env` 更换密码。员工账号不要求邮箱格式，密码至少 6 位。
-5. 真正使用公开网页 AI 采集时，设置 `LOCAL_AGENT_MODE=live`、`BRAVE_SEARCH_API_KEY`、`OPENAI_API_KEY` 和 `OPENAI_MODEL`。AI 调用由 GitHub 上的 LiteLLM Python SDK 统一封装；如使用 OpenAI-compatible 代理，可额外设置 `OPENAI_BASE_URL`，例如 `https://your-proxy.example.com/v1`。
-6. Excel 导出使用 Python 标准库生成 `.xlsx`，不需要 Node.js 或额外的导出运行时。
+```
+任务（关键词/地区/每日上限/开关）
+        │
+        ▼
+查询前沿 crawl_queries（AI 生成，按关键词+地区共享，全局去重）
+        │
+        ▼
+Brave 搜索 → 抓取公开网页 → 规则提取 + AI 复核
+        │
+        ▼
+电话校验 / 同行排除 / 电话+域名去重
+        │
+        ▼
+Supabase（waimao schema） → CRM 查看 / 导出 / 回填
+```
 
-部署到 Railway 并使用 Supabase 时，将 `CRM_DATABASE` 设置为 `supabase`，并配置 `SUPABASE_URL`、`SUPABASE_SECRET_KEY`、`SUPABASE_ADMIN_USERNAME` 和 `SUPABASE_ADMIN_PASSWORD`。CRM 不使用 Supabase Auth，也不要求员工或管理员邮箱；Supabase 只作为数据库，账号、密码哈希、角色和会话都保存在独立的 `waimao` schema 中。`SUPABASE_SECRET_KEY` 只放在 Railway 后端，严禁放入前端。
+- **任务即频道**：一个任务对应一个关键词和地区，设置每日上限与是否自动运行；不同任务可以并行采集不同关键词。
+- **查询前沿**：同一个关键词的多次任务共享同一个查询池，查询全局唯一，不会因为重复建任务而重复搜索；AI 根据已用查询生成新的搜索词，低产查询自动淘汰。
+- **AI 的边界**：AI 负责规划搜索词、判断页面是否为企业官网、提取企业名和相关性；电话和邮箱只从页面原文用正则提取，AI 不生成联系方式。
+- **去重**：企业电话标准化后去重，官网域名去重；已抓取域名跨任务、跨天记录，避免重复抓取。
 
-旧版单次搜索页在没有搜索 API Key 时，可在“公开网页 URL”框中粘贴最多 10 个公开网页；该模式仍会通过 LiteLLM 调用 AI 分析网页。CRM 的本地 mock 任务则完全离线运行。
+## 环境变量
 
-## AI SDK
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `SUPABASE_DB_URL` | 是（线上） | Supabase Postgres 连接串；未配置时本地回退 SQLite |
+| `BRAVE_SEARCH_API_KEY` | 是 | Brave Web Search |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 是 | OpenAI-compatible 接口，用于查询规划和页面复核 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 是 | 首次启动创建的管理员 |
+| `LOCAL_AGENT_MODE` | 是 | `live` 真实采集；`mock` 仅测试 |
+| `AI_ENABLED` | 否 | 默认 `1`；设为 `0` 则只用规则 |
+| `AI_MAX_CALLS_PER_RUN` | 否 | 单次任务 AI 调用上限，默认 80 |
+| `CRM_QUERIES_PER_ROUND` | 否 | 每轮搜索词数量，默认 6 |
+| `CRM_CANDIDATES_PER_ROUND` | 否 | 每轮最多处理候选站点，默认 80 |
+| `CRM_FETCH_CONCURRENCY` / `CRM_FETCH_TIMEOUT` | 否 | 抓取并发和超时 |
+| `CRM_MAX_ROUNDS` / `CRM_MAX_EMPTY_ROUNDS` / `CRM_MAX_FETCHES_PER_RUN` | 否 | 单次运行上限 |
+| `CRM_AUTO_RETRY_MINUTES` | 否 | 当天未达标的自动重试间隔，默认 30 |
 
-本项目使用 [LiteLLM](https://github.com/BerriAI/litellm) 的 Python SDK 作为统一 AI 调用层。LiteLLM 支持 OpenAI、Anthropic、Gemini 等多家模型和 OpenAI-compatible 地址，业务代码只保留统一的 Chat Completions 调用。当前默认使用 OpenAI API Key，不读取 CC Switch 或 Codex 配置。
+## 本地运行
 
-## 采集边界
+```bash
+python3 -m pip install -r requirements.txt
+cp .env.example .env   # 填 Key
+python3 app.py         # 默认 http://127.0.0.1:8766
+```
 
-- 搜索结果只用于发现候选网站。进入 Excel 的每个线索都附企业网页来源和经程序逐字核验的网页引用；AI 不提取或生成联系方式，电话或邮箱只从页面明确公开展示的业务联系方式中提取。
-- AI 只接收候选网页中最多 1,200 个字符的证据摘录。该内容会发往当前配置的模型服务；请遵守公司对外部 AI 服务的数据规定。
-- 不处理登录后页面、验证码页面、个人社交账号、个人手机号库或金融活动信息；不绕过访问控制。遵守网站 robots.txt、限速及搜索服务条款。
-- 评分是候选排序，不代表企业真实发货量或已经确认的物流需求。电销前应人工核实公司、联系方式、来源及联系适用性。
-- 采集页面限制在每个企业官网最多 2 页，页面体积不超过 1 MB，搜索结果最多 10 个，按域名去重。
+不配 `SUPABASE_DB_URL` 时使用本地 SQLite，便于测试；线上必须配置 Supabase。
 
-## 任务统计
+## Railway 部署
 
-运行记录分别展示累计搜索结果、成功读取网页、AI 符合条件、具有公开联系方式的可入库候选、已存在域名和真正新增入库的数量。搜索与筛选统计按轮次累计，可能包含重复候选；已存在和历史线索不计入本次新增。连续 3 轮没有新增后任务停止，并显示累计统计和停止原因；可通过 `CRM_MAX_EMPTY_ROUNDS` 调整阈值。
+1. Railway 项目已连接 GitHub，push 到 `main` 自动部署。
+2. 配置上面的环境变量（尤其 `SUPABASE_DB_URL`、Brave、OpenAI、管理员密码）。
+3. 应用启动时自动在 `waimao` schema 建表；健康检查 `/healthz`。
 
-升级已有 Supabase 数据库时，请执行新增的任务统计迁移后再部署后端。
+## CRM 功能
+
+- 管理员：创建任务、启动/取消、查看运行记录、管理员工。
+- 员工：查看全部线索、按条件筛选、导出 CSV/XLSX、编辑当前电销结果、导入回填模板。
+- 电销结果：未接通、号码无效、无需求、有需求、待跟进、已成交、自定义结果。
+- 导出模板带稳定线索 ID，导入只更新原线索，不重复创建。
 
 ## 验证
 
-运行单元测试及本地 CRM HTTP 端到端流程：`python3 -m unittest discover -s tests -v`
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## 边界
+
+- 只读取公开网页，遵守 robots、限速和网站条款；不登录、不绕过验证码。
+- 公开信息显示企业主营或提供国际物流、货代、报关、供应链服务的，直接排除。
+- 电话只做格式校验，不做拨通验证；有效性由电销回填确认。
+- 公开个人手机号的使用需公司合规确认。
