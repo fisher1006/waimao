@@ -298,6 +298,8 @@ BLOCKED_DOMAINS = (
     "cls.cn", "qianzhan.com", "nfnews.com", "007swz.com", "51smt.cn", "cnfa.com.cn",
     "chinadaily.com.cn", "eeo.com.cn", "mingyou360.com", "36kr.com", "kr.com",
     "573job.com", "mmsonline.com.cn", "ukezhitan.com", "wflyyxzrgs.com",
+    "164580.com", "cnebuyer.com", "supplierlist.com", "cnal.com", "jdzj.com",
+    "china9.cn", "chinaagv.com", "pack168.com", "hangzhou.com.cn", "healthcareexpo.cn",
     "cifshanghai.com", "mdtc.org.cn",
 )
 
