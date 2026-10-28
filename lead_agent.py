@@ -327,15 +327,21 @@ def search_web(query: str, count: int = 20, offset: int = 0) -> list[dict[str, s
         if wait > 0:
             time.sleep(wait)
         _LAST_SEARCH_AT = time.time()
-        response = requests.get(
-            "https://api.search.brave.com/res/v1/web/search",
-            params={
-                "q": query, "count": min(max(count, 1), 20),
-                "offset": min(max(offset, 0), 9), "country": "CN", "search_lang": "zh-hans",
-            },
-            headers={**HEADERS, "Accept": "application/json", "X-Subscription-Token": key},
-            timeout=20,
+        request_params = {
+            "q": query, "count": min(max(count, 1), 20),
+            "offset": min(max(offset, 0), 9), "country": "CN", "search_lang": "zh-hans",
+        }
+        response = _deadline_call(
+            lambda: requests.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                params=request_params,
+                headers={**HEADERS, "Accept": "application/json", "X-Subscription-Token": key},
+                timeout=20,
+            ),
+            30,
         )
+        if response is None:
+            raise RuntimeError("搜索请求超时")
         if response.status_code == 429:
             time.sleep(3 * (attempt + 1))
             continue
@@ -360,8 +366,8 @@ def _robots_allowed(url: str) -> bool:
     robots_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/robots.txt", "", ""))
     allowed = True
     try:
-        response = requests.get(robots_url, headers=HEADERS, timeout=5)
-        if response.status_code < 400:
+        response = _deadline_call(lambda: requests.get(robots_url, headers=HEADERS, timeout=5), 7)
+        if response is not None and response.status_code < 400:
             parser = urllib.robotparser.RobotFileParser(robots_url)
             parser.parse(response.text.splitlines())
             allowed = parser.can_fetch(HEADERS["User-Agent"], url)
@@ -399,7 +405,12 @@ def _fetch_page(url: str) -> tuple[str, PageParser] | None:
         candidates.append("http://" + url.removeprefix("https://"))
     for candidate in candidates:
         try:
-            response = requests.get(candidate, headers=HEADERS, timeout=timeout, allow_redirects=True)
+            response = _deadline_call(
+                lambda: requests.get(candidate, headers=HEADERS, timeout=timeout, allow_redirects=True),
+                timeout + 3,
+            )
+            if response is None:
+                continue
             response.raise_for_status()
             if len(response.content) > 1_000_000:
                 continue
@@ -468,6 +479,22 @@ AI_REVIEW_PROMPT = """你是外贸线索审核助手。只依据下面提供的�
 
 AI_LOCK = threading.Lock()
 
+def _deadline_call(fn, seconds: float, default: Any = None) -> Any:
+    """给阻塞网络调用加硬截止时间，避免慢响应拖死整轮。"""
+    box: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException:
+            pass
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return box.get("value", default)
+
+
 
 def ai_enabled() -> bool:
     return os.getenv("AI_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
@@ -501,12 +528,14 @@ def _ai_review(title: str, description: str, text: str, topic: str, budget: dict
         "temperature": 0,
         "response_format": {"type": "json_object"},
     }
-    try:
+    ai_timeout = float(os.getenv("AI_TIMEOUT", "20") or 20)
+
+    def do_post() -> Any:
         response = requests.post(
             f"{base}/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=payload,
-            timeout=float(os.getenv("AI_TIMEOUT", "30") or 30),
+            timeout=ai_timeout,
         )
         if response.status_code == 400:
             payload.pop("response_format", None)
@@ -514,8 +543,14 @@ def _ai_review(title: str, description: str, text: str, topic: str, budget: dict
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 json=payload,
-                timeout=float(os.getenv("AI_TIMEOUT", "30") or 30),
+                timeout=ai_timeout,
             )
+        return response
+
+    try:
+        response = _deadline_call(do_post, ai_timeout + 3)
+        if response is None:
+            return None
         response.raise_for_status()
         data = response.json()
         usage = data.get("usage") or {}
@@ -669,13 +704,19 @@ def ai_plan_queries(topic: str, region: str, used: list[str], limit: int,
         ],
         "temperature": 0.7,
     }
+    ai_timeout = float(os.getenv("AI_TIMEOUT", "20") or 20)
     try:
-        response = requests.post(
-            f"{base}/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json=payload,
-            timeout=float(os.getenv("AI_TIMEOUT", "30") or 30),
+        response = _deadline_call(
+            lambda: requests.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=ai_timeout,
+            ),
+            ai_timeout + 3,
         )
+        if response is None:
+            return []
         response.raise_for_status()
         data = response.json()
         usage = data.get("usage") or {}
@@ -750,9 +791,10 @@ def collect_for_queries(
     fetched_domains: list[str] = []
     workers = max(1, min(int(os.getenv("CRM_FETCH_CONCURRENCY", "8")), 12))
     chunk_size = max(workers, workers * 2)
+    round_deadline = time.monotonic() + float(os.getenv("CRM_ROUND_TIMEOUT", "240") or 240)
     with futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(candidates), chunk_size):
-            if len(leads) >= max_results:
+            if len(leads) >= max_results or time.monotonic() > round_deadline:
                 break
             job_map = {
                 pool.submit(_extract_lead, result, topic, channel, ai_budget): result
