@@ -940,7 +940,9 @@ class TaskWorker:
                 inserted += added
                 duplicate_total += duplicates
                 _patch_task(task["id"], {
-                    "progress_count": inserted, "candidate_count": candidate_total,
+                    "progress_count": (count_today_leads(task["id"]) if task.get("auto_run")
+                                       else count_task_leads_total(task["id"])),
+                    "candidate_count": candidate_total,
                     "qualified_count": qualified_total, "contactable_count": contactable_total,
                     "duplicate_count": duplicate_total,
                 })
