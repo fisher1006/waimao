@@ -544,9 +544,24 @@ def start_task(task_id: str) -> dict[str, Any]:
     task = get_task(task_id)
     if task["status"] in {"queued", "running"}:
         return task
-    _create_run(task, _as_int(task["target_count"], 100))
+    total = count_task_leads_total(task_id)
+    if task.get("auto_run") and task.get("daily_target"):
+        done_today = count_today_leads(task_id)
+        remaining = int(task["daily_target"]) - done_today
+        display = done_today
+    else:
+        remaining = _as_int(task["target_count"], 100) - total
+        display = total
+    if remaining <= 0:
+        patch = {"status": "completed", "progress_count": display, "error_message": None,
+                 "finished_at": _now()}
+        if task.get("auto_run"):
+            patch["last_run_date"] = _today()
+        _patch_task(task_id, patch)
+        return get_task(task_id)
+    _create_run(task, remaining)
     _patch_task(task_id, {
-        "status": "queued", "progress_count": 0, "candidate_count": 0, "qualified_count": 0,
+        "status": "queued", "progress_count": display, "candidate_count": 0, "qualified_count": 0,
         "contactable_count": 0, "duplicate_count": 0, "error_message": None,
         "started_at": None, "finished_at": None, "last_attempt_at": _now(),
     })
@@ -566,6 +581,13 @@ def count_run_leads(task_id: str, since: str) -> int:
         return conn.execute(
             "SELECT COUNT(*) AS n FROM waimao.leads WHERE task_id=? AND collected_at>=?",
             (task_id, since),
+        ).fetchone()["n"]
+
+
+def count_task_leads_total(task_id: str) -> int:
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM waimao.leads WHERE task_id=?", (task_id,)
         ).fetchone()["n"]
 
 
@@ -854,20 +876,31 @@ class TaskWorker:
             target = _as_int(run["target_count"], 100)
             inserted = count_run_leads(task["id"], started)
             duplicate_total = candidate_total = qualified_total = contactable_total = fetches_used = 0
-            max_rounds = max(1, _as_int(os.getenv("CRM_MAX_ROUNDS"), 12))
+            configured_rounds = _as_int(os.getenv("CRM_MAX_ROUNDS"), 0)
+            max_rounds = configured_rounds if configured_rounds > 0 else max(12, min(300, (target + 5) // 6))
             empty_limit = max(1, _as_int(os.getenv("CRM_MAX_EMPTY_ROUNDS"), 3))
-            fetch_budget = max(50, _as_int(os.getenv("CRM_MAX_FETCHES_PER_RUN"), 900))
+            configured_fetch = _as_int(os.getenv("CRM_MAX_FETCHES_PER_RUN"), 0)
+            fetch_budget = min(8000, max(900, target * 4, configured_fetch))
             queries_per_round = max(1, _as_int(os.getenv("CRM_QUERIES_PER_ROUND"), 6))
+            configured_ai = _as_int(os.getenv("AI_MAX_CALLS_PER_RUN"), 0)
+            ai_limit = min(3000, max(80, target * 2, configured_ai))
+            time_budget = max(10, _as_int(os.getenv("CRM_RUN_TIMEOUT_MINUTES"), 120)) * 60
+            run_started_mono = time.monotonic()
+            stop_reason = "rounds"
             empty_rounds = 0
             seen = seen_domains()
             reasons: Counter[str] = Counter()
             used_queries: list[str] = []
             ai_budget = {
                 "calls": 0, "tokens": 0,
-                "limit": max(0, _as_int(os.getenv("AI_MAX_CALLS_PER_RUN"), 80)),
+                "limit": ai_limit,
             }
             for _ in range(max_rounds):
                 if inserted >= target:
+                    stop_reason = "target"
+                    break
+                if time.monotonic() - run_started_mono > time_budget:
+                    stop_reason = "time"
                     break
                 if self.stop_event.is_set() or get_task(task["id"])["status"] == "cancelled":
                     self._cancel(task["id"], run_id, inserted)
@@ -922,21 +955,32 @@ class TaskWorker:
                 if added == 0:
                     empty_rounds += 1
                     if empty_rounds >= empty_limit:
+                        stop_reason = "empty"
                         break
                 else:
                     empty_rounds = 0
                 if fetches_used >= fetch_budget:
+                    stop_reason = "fetch"
                     break
             final = count_run_leads(task["id"], started)
+            total_now = count_task_leads_total(task["id"])
+            display = count_today_leads(task["id"]) if task.get("auto_run") else total_now
             status = "completed" if final >= target else "failed"
             if status == "completed":
                 message = None
-            elif empty_rounds >= empty_limit:
+            elif stop_reason == "empty":
                 message = (f"连续 {empty_limit} 轮没有新增线索；累计候选 {candidate_total}、"
                            f"已存在 {duplicate_total} 条、新增入库 {final} 条。")
+            elif stop_reason == "time":
+                message = (f"达到单次运行时长上限（{time_budget // 60} 分钟）：新增入库 {final}/{target} 条；"
+                           f"可再次启动继续采剩余目标。")
+            elif stop_reason == "fetch":
+                message = (f"达到单次抓取预算（{fetches_used} 页）：新增入库 {final}/{target} 条；"
+                           f"可再次启动继续采剩余目标。")
             else:
-                message = f"本轮采集未达到目标：新增入库 {final}/{target} 条。"
-            patch = {"status": status, "progress_count": final, "finished_at": _now(), "error_message": message}
+                message = (f"达到单次运行轮数上限（{max_rounds} 轮）：新增入库 {final}/{target} 条；"
+                           f"可再次启动继续采剩余目标。")
+            patch = {"status": status, "progress_count": display, "finished_at": _now(), "error_message": message}
             if status == "completed" and get_task(task["id"]).get("auto_run"):
                 if count_today_leads(task["id"]) >= int(task.get("daily_target") or 0):
                     patch["last_run_date"] = _today()

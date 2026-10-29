@@ -208,8 +208,9 @@ class LocalCrmFlowTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         self.assertEqual({run["keyword"] for run in runs}, {"泛行业关键词 A", "泛行业关键词 B"})
         self.assertTrue(all(run["status"] == "completed" for run in runs))
+        # 目标任务按累计口径：第一次 2 条后，第二次只补剩余 2 条
         self.assertEqual({run["keyword"]: run["inserted_count"] for run in runs}, {
-            "泛行业关键词 A": 2, "泛行业关键词 B": 4,
+            "泛行业关键词 A": 2, "泛行业关键词 B": 2,
         })
 
     def test_same_keyword_tasks_share_query_frontier_without_repeating(self):
