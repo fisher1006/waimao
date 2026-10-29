@@ -138,6 +138,8 @@ create table if not exists waimao.crawl_queries (
 create index if not exists leads_phone_idx on waimao.leads (phone_normalized);
 create index if not exists leads_domain_idx on waimao.leads (website_domain);
 create index if not exists leads_collected_idx on waimao.leads (collected_at desc);
+create index if not exists leads_task_collected_idx on waimao.leads (task_id, collected_at desc);
+create index if not exists seen_last_idx on waimao.seen_domains (last_seen desc);
 create index if not exists tasks_status_idx on waimao.tasks (status, created_at);
 create index if not exists runs_task_idx on waimao.task_runs (task_id, created_at desc);
 create index if not exists queries_keyword_idx on waimao.crawl_queries (keyword, region, status);
@@ -188,6 +190,7 @@ class Connection:
         self.postgres = postgres
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> Cursor:
+        params = tuple(value.replace("\x00", "") if isinstance(value, str) else value for value in params)
         if self.postgres:
             return Cursor(self.raw.execute(sql.replace("?", "%s"), tuple(params)), True)
         return Cursor(self.raw.execute(sql.replace("waimao.", ""), tuple(params)), False)

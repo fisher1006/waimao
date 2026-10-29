@@ -599,7 +599,7 @@ def count_today_leads(task_id: str) -> int:
         ).fetchone()["n"]
 
 
-def seen_domains(limit: int = 100000) -> set[str]:
+def seen_domains(limit: int = 300000) -> set[str]:
     init_database()
     with db.connect() as conn:
         rows = conn.execute(
@@ -884,7 +884,7 @@ class TaskWorker:
             queries_per_round = max(1, _as_int(os.getenv("CRM_QUERIES_PER_ROUND"), 6))
             configured_ai = _as_int(os.getenv("AI_MAX_CALLS_PER_RUN"), 0)
             ai_limit = min(3000, max(80, target * 2, configured_ai))
-            time_budget = max(10, _as_int(os.getenv("CRM_RUN_TIMEOUT_MINUTES"), 120)) * 60
+            time_budget = max(10, _as_int(os.getenv("CRM_RUN_TIMEOUT_MINUTES"), 180)) * 60
             run_started_mono = time.monotonic()
             stop_reason = "rounds"
             empty_rounds = 0
@@ -920,6 +920,13 @@ class TaskWorker:
                         origin = "template"
                     add_queries(task["keyword"], task["region"], fresh, origin, task["id"])
                     frontier = pending_queries(task["keyword"], task["region"], queries_per_round)
+                    if not frontier:
+                        fallback = plan_queries(
+                            task["keyword"], task["region"], len(used) + 1,
+                            queries_per_round * 3, set(used),
+                        )
+                        add_queries(task["keyword"], task["region"], fallback, "template", task["id"])
+                        frontier = pending_queries(task["keyword"], task["region"], queries_per_round)
                 if not frontier:
                     raise CRMError("没有可用的搜索查询，请检查关键词或 AI 配置。")
                 leads, stats = collect_for_queries(

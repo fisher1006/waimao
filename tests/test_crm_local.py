@@ -158,6 +158,17 @@ class LocalCrmFlowTests(unittest.TestCase):
         stats = session.get(self.base_url + "/api/stats", timeout=5).json()
         self.assertEqual(stats["total"], 0)
 
+    def test_nul_bytes_are_stripped_before_storage(self):
+        session = self.login()
+        created = session.post(self.base_url + "/api/leads", json={
+            "company_name": "测试\u0000企业有限公司", "phone_raw": "13800138000",
+            "website": "https://nul.example", "business_evidence": "证据\u0000内容",
+        }, timeout=5)
+        self.assertEqual(created.status_code, 201, created.text)
+        item = created.json()["item"]
+        self.assertEqual(item["company_name"], "测试企业有限公司")
+        self.assertEqual(item["business_evidence"], "证据内容")
+
     def test_export_import_updates_current_result_without_duplicates(self):
         session = self.login()
         created = session.post(self.base_url + "/api/leads", json={
